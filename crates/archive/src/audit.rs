@@ -115,6 +115,10 @@ pub(crate) fn read_catalog(
     root: &Path,
     target: Option<&str>,
 ) -> Result<(Vec<(Record, PathBuf)>, usize)> {
+    let records = root.join("records");
+    let Some(directory) = fs::absent(fs::CatalogDirectory::open(&records))? else {
+        return Ok((Vec::new(), 0));
+    };
     let mut by_id: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut invalid = 0;
     for path in entries(root, "records")? {
@@ -133,13 +137,15 @@ pub(crate) fn read_catalog(
             continue;
         }
         let file = files.into_iter().next().context("缺少清单文件")?;
-        let record = fs::small(&file, LIMIT)
+        let record = directory
+            .small(&file, LIMIT)
             .and_then(|data| Record::decode(&data, fs::filename(&file)?, target));
         match record {
             Ok(record) => valid.push((record, file)),
             Err(_) => invalid += 1,
         }
     }
+    directory.finish()?;
     Ok((valid, invalid))
 }
 

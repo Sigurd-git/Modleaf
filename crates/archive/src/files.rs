@@ -179,9 +179,43 @@ pub fn stamp(path: &Path) -> Result<Stamp> {
 pub fn maybe(path: &Path) -> Result<Option<Stamp>> {
     absent(stamp(path))
 }
+/// A read-only snapshot of one directory. Each catalog file is still opened
+/// afresh without following links. Pinning the directory avoids traversing the
+/// same ancestors thousands of times on the critical path of a WeChat click.
+pub(crate) struct CatalogDirectory<'a> {
+    path: &'a Path,
+    dir: File,
+    initial: Stamp,
+}
+impl<'a> CatalogDirectory<'a> {
+    pub(crate) fn open(path: &'a Path) -> Result<Self> {
+        let dir = walk(path, false)?;
+        let initial = Stamp::of(&dir.metadata()?);
+        Ok(Self { path, dir, initial })
+    }
+    pub(crate) fn small(&self, path: &Path, limit: u64) -> Result<Vec<u8>> {
+        ensure!(path.parent() == Some(self.path), "清单位置不符");
+        let name = cstr(path.file_name().context("清单名为空")?)?;
+        let f = open_at(&self.dir, &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        read_bounded(f, limit)
+    }
+    pub(crate) fn finish(self) -> Result<()> {
+        let current = walk(self.path, false)?;
+        ensure!(
+            self.initial == Stamp::of(&current.metadata()?)
+                && self.initial == Stamp::of(&self.dir.metadata()?),
+            "读取时清单目录发生变化，请刷新后重试"
+        );
+        Ok(())
+    }
+}
 pub fn small(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let f = open(path)?;
-    let meta = Stamp::of(&f.metadata()?);
+    read_bounded(open(path)?, limit)
+}
+fn read_bounded(f: File, limit: u64) -> Result<Vec<u8>> {
+    let info = f.metadata()?;
+    ensure!(info.is_file(), "文件类型不符合要求");
+    let meta = Stamp::of(&info);
     ensure!(meta.size <= limit, "文件过大");
     let mut buf = Vec::with_capacity(meta.size as usize);
     (&f).take(limit + 1).read_to_end(&mut buf)?;
@@ -279,4 +313,34 @@ pub fn checksum_matches(data: &[u8], expected: &str) -> bool {
 pub fn make_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_rejects_swapped_directories_and_nested_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let path = base.join("records");
+        fs::create_dir(&path)?;
+        let file = path.join("manifest.json");
+        fs::write(&file, b"first")?;
+        let pin = CatalogDirectory::open(&path)?;
+        assert_eq!(pin.small(&file, 32)?, b"first");
+        assert!(pin.small(&path.join("nested/item.json"), 32).is_err());
+        assert!(pin.small(&file, 4).is_err());
+        fs::rename(&path, base.join("moved"))?;
+        fs::create_dir(&path)?;
+        fs::write(&file, b"second")?;
+        assert_eq!(pin.small(&file, 32)?, b"first");
+        assert!(pin.finish().is_err());
+
+        let pin = CatalogDirectory::open(&path)?;
+        assert_eq!(pin.small(&file, 32)?, b"second");
+        fs::write(path.join("more.json"), b"changed")?;
+        assert!(pin.finish().is_err());
+        CatalogDirectory::open(&path)?.finish()
+    }
 }

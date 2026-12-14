@@ -114,7 +114,7 @@ impl Backend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Folder { .. } => "文件夹",
-            Self::Mounted { .. } => "已挂载 · 只读",
+            Self::Mounted { .. } => "挂载路径 · 只读",
             Self::Server { connection } if connection.web() => "WebDAV",
             Self::Server { connection } if connection.endpoint.starts_with("sftp:") => "SFTP",
             Self::Server { connection } if connection.endpoint.starts_with("ftps:") => "FTPS",

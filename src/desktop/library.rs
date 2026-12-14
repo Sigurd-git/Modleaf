@@ -582,7 +582,11 @@ impl Desktop {
                         if let Some(m)=&r.migration{for path in &m.paths{ui.label(caption(path));}}
                         if let Some(s)=&r.session{ui.label(&s.id);if let Some(project)=&s.project{ui.label(caption(project));}}
                         ui.label(caption("SHA-256"));ui.add(Label::new(RichText::new(&r.sha256).monospace()).wrap());
-                        if ui.button("复制记录 ID").clicked(){ui.ctx().copy_text(r.id.clone());}
+                        ui.horizontal_wrapped(|ui|{
+                            if ui.button("复制原相对路径").clicked(){ui.ctx().copy_text(r.paths.join("\n"));}
+                            if ui.button("复制 SHA-256").clicked(){ui.ctx().copy_text(r.sha256.clone());}
+                            if ui.button("复制记录 ID").clicked(){ui.ctx().copy_text(r.id.clone());}
+                        });
                     });
                     ui.separator();
                     ui.horizontal_wrapped(|ui|{

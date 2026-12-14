@@ -210,7 +210,7 @@ impl Desktop {
                     }
                 }
                 ui.label(caption(
-                    "挂载目录可只读取回。上传与释放需要配置与旧清单匹配的直连。",
+                    "可离线搜索清单。取回文件前请挂载原目录或设置直连。上传与释放需要直连。",
                 ));
             } else if p.backend.direct() {
                 let saved = self.settings.remembered.contains(&p.target);
@@ -615,7 +615,18 @@ impl Desktop {
                 ui.add(egui::DragValue::new(&mut self.policy.minimum_mib).range(0..=102400));
                 ui.label("MiB");
             });
-            ui.label(caption("填写 0 MiB 可包含小文件。会话以最近活动时间为准。"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("含小文件 · 满 1 天").clicked() {
+                    self.policy.minimum_days = 1;
+                    self.policy.minimum_mib = 0;
+                }
+                if ui.button("恢复默认范围").clicked() {
+                    let defaults = Policy::default();
+                    self.policy.minimum_days = defaults.minimum_days;
+                    self.policy.minimum_mib = defaults.minimum_mib;
+                }
+                ui.label(caption("会话以最近活动时间为准。"));
+            });
         });
         full(ui, |ui| {
             ui.horizontal(|ui| {
