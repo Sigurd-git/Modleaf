@@ -1,0 +1,9 @@
+[package]
+name = "leaf-outlook"
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[dependencies]
+leaf-archive-kit = {path="../../crates/archive-kit"}

@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "id": "example.textedit.tools",
+  "name": "Text Tools",
+  "version": "1.0.0",
+  "target": "com.apple.TextEdit",
+  "description": "整理手动输入的文字，合并空行或按行去重。不会读取打开的文稿。",
+  "actions": [
+    {"id":"compact","label":"合并空行"},
+    {"id":"unique","label":"按行去重"}
+  ]
+}

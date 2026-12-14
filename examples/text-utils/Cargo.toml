@@ -1,0 +1,9 @@
+[package]
+name = "text-utils"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+modleaf-sdk = {path="../../crates/sdk"}

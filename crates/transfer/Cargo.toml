@@ -1,0 +1,23 @@
+[package]
+name = "leaf-archive-transfer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+
+[dependencies]
+leaf-archive-stream = { path = "../stream" }
+anyhow = "1"
+dirs = "6"
+getrandom = "0.4"
+purecrypto = { version = "=0.10.9", default-features = false, features = ["std", "tls"] }
+puressh = { version = "=0.2.10", default-features = false, features = ["client", "multichannel"] }
+serde_json = "1"
+rustls-native-certs = "0.8"
+sha2 = "0.10"
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"

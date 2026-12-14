@@ -1,0 +1,13 @@
+[package]
+name = "modleaf-package"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+dirs = "6"
+png = "0.18"
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }

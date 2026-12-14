@@ -1,0 +1,34 @@
+[package]
+name = "leaf-archive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+leaf-archive-stream = { path = "../stream" }
+leaf-archive-kit = { path = "../archive-kit" }
+leaf-wechat = { path = "../../plugins/wechat" }
+leaf-whatsapp = { path = "../../plugins/whatsapp" }
+leaf-codex = { path = "../../plugins/codex" }
+leaf-claude-code = { path = "../../plugins/claude-code" }
+leaf-outlook = { path = "../../plugins/outlook" }
+leaf-archive-dav = {path="../dav"}
+leaf-archive-transfer = {path="../transfer"}
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+filetime = "0.2"
+libc = "0.2"
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zeroize = "1"
+pinyin = {version="0.11", default-features=false,features=["plain"]}
+modleaf-platform = {path="../platform"}

@@ -1,0 +1,49 @@
+[workspace]
+members = ["crates/*", "plugins/*", "examples/text-utils"]
+resolver = "3"
+
+[package]
+name = "modleaf"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "A Rust desktop host for app-specific macOS plugins"
+repository = "https://github.com/Sigurd-git/Modleaf"
+default-run = "modleaf"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd", "dep:image","dep:modleaf-package"]
+
+[dependencies]
+modleaf-sdk = { path = "crates/sdk" }
+leaf-archive = { path = "crates/archive" }
+leaf-wx-observer = { path = "crates/wx-observer" }
+modleaf-runtime = {path="crates/runtime"}
+modleaf-platform = {path="crates/platform",features=["keychain"]}
+modleaf-package = {path="crates/package", optional=true}
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+zeroize = "1"
+eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts","glow","wayland","x11","accesskit"] }
+rfd = {version = "0.17", optional = true}
+image = {version = "0.25", optional = true, default-features = false, features = ["jpeg","png","webp","gif"]}
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+
+# Keep Rust metadata intact in build-time proc-macro dynamic libraries.
+[profile.release.build-override]
+strip = "none"
