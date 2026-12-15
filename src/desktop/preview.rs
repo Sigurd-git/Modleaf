@@ -19,15 +19,23 @@ pub(super) struct Preview {
     texture: Option<egui::TextureHandle>,
 }
 
-fn transcript(line: &str, source: Source, partial: &mut bool) -> Option<Message> {
-    let object: Value = serde_json::from_str(line).ok()?;
+fn transcript(object: &Value, source: Source, partial: &mut bool) -> Option<Message> {
+    if source == Source::Codex && object["type"] == "event_msg" {
+        let body = &object["payload"];
+        let user = match body["type"].as_str()? {
+            "user_message" => true,
+            "agent_message" => false,
+            _ => return None,
+        };
+        return excerpt(body["message"].as_str()?, user, partial);
+    }
     let body = match (source, object["type"].as_str()?) {
         (Source::Codex, "response_item")
             if matches!(object["payload"]["type"].as_str(), None | Some("message")) =>
         {
             &object["payload"]
         }
-        (Source::Codex, "message") => &object,
+        (Source::Codex, "message") => object,
         (Source::ClaudeCode, "user" | "assistant")
             if ["isMeta", "isSidechain", "isCompactSummary"]
                 .iter()
@@ -37,7 +45,12 @@ fn transcript(line: &str, source: Source, partial: &mut bool) -> Option<Message>
         }
         _ => return None,
     };
-    let user = match body["role"].as_str()? {
+    let role = body["role"].as_str().or_else(|| {
+        (source == Source::ClaudeCode)
+            .then(|| object["type"].as_str())
+            .flatten()
+    })?;
+    let user = match role {
         "user" => true,
         "assistant" => false,
         _ => return None,
@@ -58,6 +71,9 @@ fn transcript(line: &str, source: Source, partial: &mut bool) -> Option<Message>
             .collect::<Vec<_>>()
             .join("\n\n"),
     };
+    excerpt(&text, user, partial)
+}
+fn excerpt(text: &str, user: bool, partial: &mut bool) -> Option<Message> {
     let text = text.trim();
     if text.is_empty()
         || [
@@ -89,10 +105,30 @@ fn parse(mut text: String, session: bool, source: Source) -> (Vec<Message>, bool
         }
     }
     if session {
-        let lines = text
+        // Codex can record the same turn as both a response and its UI event.
+        // Remove only adjacent mirrors, never two repeated messages of one kind.
+        let mut lines: Vec<Message> = Vec::new();
+        let mut last_kind = None;
+        for object in text
             .lines()
-            .filter_map(|l| transcript(l, source, &mut partial))
-            .collect();
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        {
+            let Some(message) = transcript(&object, source, &mut partial) else {
+                continue;
+            };
+            let event = object["type"] == "event_msg";
+            if source == Source::Codex
+                && last_kind == Some(!event)
+                && lines.last().is_some_and(|last| {
+                    last.speaker == message.speaker && last.value == message.value
+                })
+            {
+                last_kind = None;
+                continue;
+            }
+            last_kind = Some(event);
+            lines.push(message);
+        }
         (lines, partial)
     } else {
         let mut blocks = Vec::new();
@@ -183,20 +219,19 @@ impl Preview {
 }
 impl Desktop {
     pub(super) fn preview(&mut self, ui: &mut Ui, p: &mut Preview) -> bool {
-        let mut close = false;
+        let mut close = !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
         let mut dispatch = None;
         let d = &p.data;
         let row = &d.row;
         ui.horizontal(|ui| {
-            ui.add_sized(
-                [ui.available_width() - 100., 28.],
-                Label::new(title(file_title(row)))
-                    .truncate()
-                    .halign(Align::Min),
-            )
-            .on_hover_text(file_title(row));
+            left_label(ui, ui.available_width() - 100., 30., title(file_title(row)))
+                .on_hover_text(file_title(row));
             right(ui, |ui| {
-                close = ui.button("关闭预览").clicked();
+                close |= ui
+                    .button("关闭预览")
+                    .on_hover_text("Esc 或空格关闭预览")
+                    .clicked();
             });
         });
         ui.label(caption(format!(
@@ -210,7 +245,7 @@ impl Desktop {
             }
         )));
         ui.separator();
-        let h = (ui.ctx().content_rect().height() - 240.).clamp(220., 640.);
+        let h = (ui.ctx().content_rect().height() - 299.).clamp(205., 640.);
         if let Some(texture) = &p.texture {
             ui.vertical_centered(|ui| {
                 let egui::Vec2 { x: w, y } = texture.size_vec2();
@@ -270,6 +305,29 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transcript_shows_event_only_and_legacy_messages_without_pair_duplicates() {
+        let events=[
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"正文"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"回答"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"回答"}]}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"再试"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"再试"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"hidden","message":"hidden"}}"#,
+        ].join("\n");
+        let (items, cropped) = parse(events, true, Source::Codex);
+        assert!(!cropped);
+        assert_eq!(
+            items.iter().map(|x| x.value.as_str()).collect::<Vec<_>>(),
+            ["正文", "回答", "再试", "再试"]
+        );
+        let (items, _) = parse(
+            r#"{"type":"user","message":{"content":"original"}}"#.into(),
+            true,
+            Source::ClaudeCode,
+        );
+        assert_eq!(items[0].value, "original");
+    }
     #[test]
     fn transcript_filters_tools_roles_and_incomplete_suffix() {
         let text=[

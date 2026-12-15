@@ -88,17 +88,20 @@ impl Network {
             )?));
         }
         Ok(Box::new(Transfer::connect(
-            Config {
-                endpoint: self.endpoint.clone(),
-                username: self.username.clone(),
-                root: self.root.clone(),
-                directory: dir.into(),
-                identity: target.into(),
-                known_hosts: self.known_hosts.clone(),
-                key_file: self.key_file.clone(),
-            },
+            self.transfer_config(dir, target),
             secret,
         )?))
+    }
+    fn transfer_config(&self, dir: &str, target: &str) -> Config {
+        Config {
+            endpoint: self.endpoint.clone(),
+            username: self.username.clone(),
+            root: self.root.clone(),
+            directory: dir.into(),
+            identity: target.into(),
+            known_hosts: self.known_hosts.clone(),
+            key_file: self.key_file.clone(),
+        }
     }
 }
 
@@ -204,6 +207,32 @@ impl Profile {
         };
         p.validate()?;
         Ok(p)
+    }
+    /// Test the configured destination without listing user content, writing a marker
+    /// or creating remote folders. True means the manifest directory already exists.
+    pub fn probe(&self, secret: &str) -> Result<bool> {
+        self.validate()?;
+        match &self.backend {
+            Backend::Server { connection: n } if n.web() => Dav::connect(
+                &n.endpoint,
+                &n.username,
+                secret,
+                &n.root,
+                &self.policy.directory,
+            )?
+            .probe(),
+            Backend::Server { connection: n } => Transfer::connect(
+                n.transfer_config(&self.policy.directory, &self.target),
+                secret,
+            )?
+            .probe(),
+            Backend::Mounted { vault, .. } | Backend::Folder { vault } => {
+                self.open(secret)?;
+                let records = vault.join("records");
+                Ok(fs::absent(fs::directory(&records, false))?.is_some())
+            }
+            Backend::Detached => bail!("这里只保存了本机清单。请先连接原服务器或挂载原目录。"),
+        }
     }
     pub fn open(&self, secret: &str) -> Result<Box<dyn Store>> {
         self.validate()?;

@@ -4,7 +4,7 @@ use rustls::{
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::Arc,
     thread,
@@ -32,6 +32,31 @@ fn configure(stream: &TcpStream) {
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+}
+
+#[test]
+fn probe_classifies_tls_handshake_failure_without_echoing_the_endpoint() {
+    let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("https://{}/private-dav", target.local_addr().unwrap());
+    let target = thread::spawn(move || {
+        let (mut tcp, _) = target.accept().unwrap();
+        configure(&tcp);
+        let mut hello = [0; 128];
+        assert!(tcp.read(&mut hello).unwrap() > 0);
+        tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        // Let the client read the response before closing a socket with an
+        // unread part of its ClientHello, which can otherwise cause a reset.
+        let _ = io::copy(&mut tcp, &mut io::sink());
+    });
+    let dav = Dav::connect(&endpoint, "private-user", "private-secret", "", "Archive").unwrap();
+    let error = dav.probe().unwrap_err();
+    assert_eq!(
+        format!("{error:?}"),
+        "WebDAV PROPFIND failed: TLS handshake failed"
+    );
+    assert_eq!(error.chain().count(), 1);
+    target.join().unwrap();
 }
 
 #[test]

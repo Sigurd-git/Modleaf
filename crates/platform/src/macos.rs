@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const QUARANTINE: &CStr = c"com.apple.quarantine";
 
 mod thumbnail;
+#[cfg(feature = "app-icons")]
+pub(crate) use thumbnail::app_icon_png;
 pub(super) use thumbnail::thumbnail_png;
 
 pub(super) fn is_running(bundle: &str) -> bool {

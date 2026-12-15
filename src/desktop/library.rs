@@ -86,8 +86,11 @@ pub(super) struct Library {
     filter: Filter,
     previous: Option<Filter>,
     results: Vec<usize>,
-    page: usize,
+    reveal: bool,
+    list_focus: Option<egui::Id>,
     pub marked: BTreeSet<String>,
+    eligible: BTreeSet<String>,
+    scope: BTreeSet<Source>,
     chosen: Option<String>,
     pub scan: Option<Scan>,
     pub scan_page: usize,
@@ -102,8 +105,7 @@ impl Library {
     pub fn accept(&mut self, index: Index) {
         self.previous = None;
         self.index = index;
-        self.marked
-            .retain(|id| self.index.items.iter().any(|r| &r.id == id));
+        self.reveal |= self.chosen.is_none();
         self.scan_count = usize::MAX;
     }
     pub fn invalidate_thumbnail(&mut self, r: &Record) {
@@ -112,6 +114,7 @@ impl Library {
     pub fn scanned(&mut self, report: Scan) {
         self.scan = Some(report);
         self.scan_page = 0;
+        self.scan_query.clear();
         self.scan_count = usize::MAX;
         self.scan_matches.clear();
     }
@@ -147,17 +150,26 @@ impl Library {
             ..Default::default()
         };
         self.chosen = None;
+        self.reveal = true;
         self.marked.clear();
         self.previous = None;
     }
-    fn filter(&mut self) {
-        if self.previous.as_ref() == Some(&self.filter) {
+    pub fn wechat_cards(&mut self) {
+        self.filter_source(Source::Wechat);
+        self.filter.media = Some(Media::Document);
+    }
+    fn filter(&mut self, policy: &Policy) {
+        if self.previous.as_ref() == Some(&self.filter) && self.scope == policy.sources {
             return;
         }
-        let changed = self.previous.is_some();
-        if changed {
-            self.page = 0;
-            self.marked.clear();
+        if let Some(old) = &self.previous {
+            self.reveal = true;
+            let mut prior = old.clone();
+            prior.sort = self.filter.sort;
+            if prior != self.filter {
+                self.marked.clear();
+                self.chosen = None;
+            }
         }
         let f = &self.filter;
         self.previous = Some(f.clone());
@@ -219,13 +231,21 @@ impl Library {
             .results
             .iter()
             .fold(0u64, |n, &i| n.saturating_add(items[i].bytes));
-        self.page = self.page.min(self.results.len().saturating_sub(1) / PAGE);
+        self.scope = policy.sources.clone();
+        self.eligible = self
+            .results
+            .iter()
+            .filter(|&&i| self.index.can_release(policy, i))
+            .map(|&i| items[i].id.clone())
+            .collect();
+        self.marked.retain(|id| self.eligible.contains(id));
         if !self
             .results
             .iter()
             .any(|&i| Some(&items[i].id) == self.chosen.as_ref())
         {
-            self.chosen = None;
+            self.chosen = self.results.first().map(|&i| items[i].id.clone());
+            self.reveal = true;
         }
     }
 }
@@ -311,11 +331,27 @@ impl Desktop {
                         .join("\n"),
                 );
             }
-            ui.add(
-                TextEdit::singleline(&mut l.scan_query)
-                    .hint_text("搜索候选文件")
-                    .desired_width(285.),
-            );
+            if scan.candidates.is_empty() {
+                ui.label(caption(
+                    "没有符合条件的文件。请核对来源目录、天数、文件大小和类型。",
+                ));
+                return;
+            }
+            ui.horizontal(|ui| {
+                let q = ui.add(
+                    TextEdit::singleline(&mut l.scan_query)
+                        .hint_text("搜索候选文件")
+                        .desired_width(285.),
+                );
+                if ui.is_enabled()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+                {
+                    q.request_focus();
+                }
+                if !l.scan_query.is_empty() && ui.button("清空搜索").clicked() {
+                    l.scan_query.clear();
+                }
+            });
             if l.scan_previous != l.scan_query || l.scan_count != scan.candidates.len() {
                 let search = Search::new(&l.scan_query);
                 let mut found = scan
@@ -329,6 +365,9 @@ impl Desktop {
                 l.scan_previous = l.scan_query.clone();
                 l.scan_count = scan.candidates.len();
                 l.scan_page = 0;
+            }
+            if l.scan_matches.is_empty() {
+                ui.label(caption("没有匹配的候选文件。请换个关键词或清空搜索。"));
             }
             for &i in l.scan_matches.iter().skip(l.scan_page * PAGE).take(PAGE) {
                 let r = &scan.candidates[i];
@@ -352,29 +391,35 @@ impl Desktop {
         });
     }
     pub(super) fn gallery(&mut self, ui: &mut Ui) {
+        let dirty = self.dirty;
+        let idle = !self.busy();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("归档文件").size(27.).strong());
-            right(ui, |ui| {
-                if ui
-                    .add_enabled(
-                        !self.busy() && self.selected().is_some(),
-                        egui::Button::new("同步网盘清单"),
-                    )
-                    .on_hover_text("只补回缺少的记录，不还原文件")
-                    .clicked()
-                {
-                    self.operation(OperationKind::Sync);
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy() && self.selected().is_some(),
-                        egui::Button::new("刷新本机"),
-                    )
-                    .clicked()
-                {
-                    self.dirty = true;
-                }
-            });
+            ui.label(title("归档文件").size(24.));
+            if let Some(p) = self.selected() {
+                let live = !matches!(p.backend, Backend::Detached);
+                let name = if p.backend.direct() {
+                    "同步网盘清单"
+                } else {
+                    "同步清单"
+                };
+                right(ui, |ui| {
+                    if live
+                        && ui
+                            .add_enabled(idle, primary(name))
+                            .on_hover_text("只补回缺少的记录，不还原文件")
+                            .clicked()
+                    {
+                        self.operation(OperationKind::Sync);
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("刷新本机"))
+                        .on_hover_text("重新检查本机清单和文件状态，不连接服务器")
+                        .clicked()
+                    {
+                        self.dirty = true;
+                    }
+                });
+            }
         });
         if !self.choose_location(ui) {
             return;
@@ -382,8 +427,41 @@ impl Desktop {
         let Some(p) = self.selected().cloned() else {
             return;
         };
+        let live = !matches!(p.backend, Backend::Detached);
+        if !live {
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, "仅本机清单", false);
+                ui.label(caption(
+                    "可搜索并查看已缓存的预览。连接归档后可以取回原件。",
+                ));
+                if ui.button("设置连接").clicked() {
+                    self.navigate(Page::Locations);
+                }
+            });
+        }
         if self.library.index.target != p.target {
-            ui.label(caption("本机清单尚未加载。"));
+            full(ui, |ui| {
+                if !idle || dirty {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在读取本机清单…");
+                    });
+                } else {
+                    row(
+                        ui,
+                        "本机清单未加载",
+                        "上次读取已停止或遇到错误。请重新读取，或在活动记录中查看原因。",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("重新读取")).clicked() {
+                            self.dirty = true;
+                        }
+                        if ui.button("查看活动记录").clicked() {
+                            self.navigate(Page::History);
+                        }
+                    });
+                }
+            });
             return;
         }
         if self.library.index.bad > 0 {
@@ -391,7 +469,7 @@ impl Desktop {
                 ui,
                 true,
                 format!(
-                    "{} 份异常清单已隔离显示。同步网盘清单可尝试修复，原有字节会保留。",
+                    "{} 份异常清单未参与显示。连接原归档后可尝试同步清单修复，异常记录会保留。",
                     self.library.index.bad
                 ),
             );
@@ -409,15 +487,18 @@ impl Desktop {
             });
         }
         let mut first = false;
+        let mut clear_expired = false;
         let l = &mut self.library;
         ui.horizontal(|ui| {
             let search = ui.add(
                 TextEdit::singleline(&mut l.filter.query)
-                    .hint_text("搜索名称、路径、拼音、日期或会话关键词")
+                    .hint_text("⌘F　搜索名称、路径、拼音、日期或会话")
                     .desired_width((ui.available_width() - 248.).max(170.))
                     .margin(Margin::symmetric(12, 8)),
             );
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            if self.dialog.is_none()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            {
                 search.request_focus();
             }
             first = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -453,6 +534,14 @@ impl Desktop {
                     }
                 });
             ui.checkbox(&mut l.filter.dates, "修改日期");
+            if ui
+                .add_enabled(idle, egui::Button::new("清理到期预览"))
+                .on_hover_text("只清理到期且未编辑的预览副本")
+                .clicked()
+                && idle
+            {
+                clear_expired = true;
+            }
         });
         if l.filter.dates {
             ui.horizontal(|ui| {
@@ -470,156 +559,287 @@ impl Desktop {
                 ui.label(caption("按本机时区筛选，留空表示不限"));
             });
         }
-        l.filter();
+        if clear_expired {
+            self.operation(OperationKind::Trim);
+            return;
+        }
+        let policy = self.settings.active_policy(&p);
+        l.filter(&policy);
         if let Some(error) = &l.error {
             note(ui, true, error);
             return;
         }
         if l.results.is_empty() {
+            let empty = l.index.items.is_empty();
+            let wechat = l.filter.src == Some(Source::Wechat);
+            let mut plan = false;
             full(ui, |ui| {
-                if l.index.items.is_empty() {
+                if empty {
                     row(
                         ui,
                         "还没有归档文件",
-                        "可以先在「备份计划」里扫描。已在其他 Mac 上备份过，请同步网盘清单。",
+                        if live {
+                            "可以先扫描本机。已在其他 Mac 上备份过，请点右上角同步清单。"
+                        } else {
+                            "请先连接原来的存储位置，或选择一个可写的位置进行备份。"
+                        },
                     );
                 } else {
-                    row(ui, "没有匹配的文件", "试试文件名的一部分，或重置筛选条件。");
+                    row(
+                        ui,
+                        if wechat {
+                            "没有匹配的微信文件"
+                        } else {
+                            "没有匹配的文件"
+                        },
+                        "试试文件名的一部分，或重置筛选条件。",
+                    );
                 }
+                ui.horizontal_wrapped(|ui| {
+                    if !empty && ui.button("清除筛选").clicked() {
+                        l.filter = Filter::default();
+                    }
+                    if empty || wechat {
+                        plan = ui.add(primary("查看备份计划")).clicked();
+                    }
+                });
             });
+            if plan {
+                self.navigate(Page::Plans);
+            }
             return;
         }
         if first {
             l.chosen = Some(l.index.items[l.results[0]].id.clone());
-            l.page = 0;
+            l.reveal = true;
         }
-        ui.horizontal(|ui| {
-            ui.label(caption(format!(
-                "{} 项   ·   {}   ·   已勾选 {}",
-                l.results.len(),
-                human(l.selected_total),
-                l.marked.len()
-            )));
-            right(ui, |ui| {
-                if ui.button("清除勾选").clicked() {
-                    l.marked.clear();
+        let release = p.backend.direct() && l.index.bad == 0 && l.index.pending.is_empty();
+        let mut show_release = false;
+        let mut no_selection = false;
+        if !release {
+            l.marked.clear();
+        }
+        ui.horizontal_wrapped(|ui|{
+            ui.label(caption(format!("{} 项   ·   {}",l.results.len(),human(l.selected_total))));
+            if release{
+                if l.marked.is_empty(){
+                    if ui.add_enabled(idle,egui::Button::new("勾选可释放项")).on_hover_text("仅勾选当前筛选结果内、已加入计划且有本机原件的聊天附件。真正释放前还要逐份验算。").clicked(){
+                        l.marked=l.eligible.clone();
+                        if l.marked.is_empty(){no_selection=true;}
+                    }
+                    ui.label(caption("勾选框仅用于释放本机原件"));
+                }else{
+                    if ui.button("清除勾选").clicked(){l.marked.clear();}
+                    if !l.marked.is_empty() && ui.add_enabled(idle,danger(&format!("检查并释放 {} 项…",l.marked.len()))).clicked(){show_release=true;}
+                    ui.label(caption("修改筛选会清空勾选"));
                 }
-                if ui.button("勾选符合释放条件的结果").clicked() {
-                    l.marked = l
-                        .results
-                        .iter()
-                        .map(|&i| (&l.index.items[i], l.index.availability[i]))
-                        .filter(|(r, s)| {
-                            matches!(
-                                s,
-                                Presence::Original | Presence::Restored | Presence::Changed
-                            ) && plugin(r.source).release_supported()
-                        })
-                        .map(|(r, _)| r.id.clone())
-                        .collect();
-                }
-            });
+            }else if !p.backend.direct(){
+                ui.label(caption("只有直连网盘并重新校验后，才可释放本机原件"));
+            }
         });
-        l.thumbnails.option(ui);
-        self.file_rows(ui, &p);
+        if show_release {
+            let items = l
+                .results
+                .iter()
+                .filter(|&&i| {
+                    l.marked.contains(&l.index.items[i].id) && l.index.can_release(&policy, i)
+                })
+                .map(|&i| l.index.items[i].clone())
+                .collect();
+            self.dialog = Some(Dialog::Release {
+                items,
+                external: None,
+                agree: false,
+            });
+        }
+        if live {
+            l.thumbnails.option(ui);
+        }
+        self.file_rows(ui, &p, release);
+        if no_selection {
+            self.report(false,"没有可释放的附件。请检查本机是否有原件，以及对应应用是否已启用并加入此位置的备份计划。");
+        }
     }
 }
-
+impl Index {
+    fn can_release(&self, policy: &Policy, i: usize) -> bool {
+        let row = &self.items[i];
+        eligible(policy, row.source, self.availability[i], self.missing[i])
+    }
+}
+fn eligible(policy: &Policy, src: Source, presence: Presence, missing: bool) -> bool {
+    !missing
+        && policy.sources.contains(&src)
+        && plugin(src).release_supported()
+        && matches!(
+            presence,
+            Presence::Original | Presence::Restored | Presence::Changed
+        )
+}
 impl Desktop {
-    fn file_rows(&mut self, ui: &mut Ui, p: &Profile) {
+    fn file_rows(&mut self, ui: &mut Ui, p: &Profile, release: bool) {
+        const HEIGHT: f32 = 52.;
+        const GAP: f32 = 5.;
         let mut request = None;
         let mut bind = None;
         let mut trim = None;
         let busy = self.busy();
+        let live = !matches!(p.backend, Backend::Detached);
         let can_preview = self.can_preview() && self.dialog.is_none();
         let l = &mut self.library;
-        let start = l.page * PAGE;
         let mut visible = vec![];
+        let h =
+            (ui.clip_rect().height() - (ui.next_widget_position().y - ui.max_rect().top()) - 14.)
+                .max(246.);
+        let focus = ui.memory(|mem| mem.focused());
+        let keyboard =
+            self.dialog.is_none() && ui.is_enabled() && (focus.is_none() || focus == l.list_focus);
+        let pos = l
+            .results
+            .iter()
+            .position(|&i| Some(&l.index.items[i].id) == l.chosen.as_ref())
+            .unwrap_or(0);
+        let mut selected = pos;
+        if keyboard {
+            let jump = (h / (HEIGHT + GAP)).floor().max(1.) as usize;
+            let end = l.results.len() - 1;
+            ui.input_mut(|i| {
+                use egui::Key::*;
+                for (key, target) in [
+                    (ArrowDown, (pos + 1).min(end)),
+                    (ArrowUp, pos.saturating_sub(1)),
+                    (PageUp, pos.saturating_sub(jump)),
+                    (PageDown, (pos + jump).min(end)),
+                    (Home, 0),
+                    (End, end),
+                ] {
+                    if i.consume_key(egui::Modifiers::NONE, key) {
+                        selected = target;
+                        l.reveal = true;
+                        break;
+                    }
+                }
+                if can_preview && i.consume_key(egui::Modifiers::NONE, Space) {
+                    request = Some(OperationKind::Preview(
+                        l.index.items[l.results[selected]].clone(),
+                    ));
+                }
+            });
+        }
+        if pos != selected {
+            l.chosen = Some(l.index.items[l.results[selected]].id.clone());
+        }
         ui.columns(2,|columns|{
             let list=&mut columns[0];
-            list.spacing_mut().item_spacing.y=3.;
-            for &i in l.results.iter().skip(start).take(PAGE){
-                let r=&l.index.items[i];
-                let active=l.chosen.as_ref()==Some(&r.id);
-                let on=l.marked.contains(&r.id);
-                list.push_id(&r.id,|ui|{
-                    Frame::new().fill(if active{MINT}else{WHITE}).stroke(egui::Stroke::new(1.,if active{BRIGHT}else{EDGE})).corner_radius(8).inner_margin(Margin::symmetric(8,6)).show(ui,|ui|{
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui|{
+            list.spacing_mut().item_spacing.y=GAP;
+            let mut scroll=ScrollArea::vertical().id_salt(("records",&p.target)).max_height(h).auto_shrink([false,false]);
+            if std::mem::take(&mut l.reveal){
+                let offset=(selected as f32*(HEIGHT+GAP)-(h-HEIGHT)*0.5).max(0.);
+                scroll=scroll.vertical_scroll_offset(offset);
+            }
+            scroll.show_rows(list,HEIGHT,l.results.len(),|ui,range|{
+                for row in range{
+                    let i=l.results[row];
+                    let r=&l.index.items[i];
+                    let active=selected==row;
+                    let on=l.marked.contains(&r.id);
+                    ui.push_id(&r.id,|ui|{
+                        let w=ui.available_width();
+                        let (rect,_)=ui.allocate_exact_size(vec2(w,HEIGHT),egui::Sense::hover());
+                        let check=release&&l.eligible.contains(&r.id);
+                        let mut hit=rect;
+                        if check {hit.min.x+=39.;}
+                        let area=ui.interact(hit,ui.id().with("record"),egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{}\n{}\n双击预览",r.title(),r.paths.join("\n")));
+                        area.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,ui.is_enabled(),active,r.title()));
+                        let stroke=if active||area.has_focus(){BRIGHT}else{EDGE};
+                        ui.painter().rect_filled(rect,9.,if active{MINT}else if area.hovered(){RAIL}else{WHITE});
+                        ui.painter().rect_stroke(rect,9.,egui::Stroke::new(1.,stroke),egui::StrokeKind::Inside);
+                        if area.has_focus(){l.list_focus=Some(area.id);}
+                        if area.clicked(){
+                            selected=row;l.chosen=Some(r.id.clone());l.list_focus=Some(area.id);
+                        }
+                        if area.double_clicked()&&can_preview{request=Some(OperationKind::Preview(r.clone()));}
+                        let inside=rect.shrink2(vec2(9.,4.));
+                        let mut entry=ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(egui::Layout::left_to_right(Align::Center)));
+                        entry.spacing_mut().item_spacing.x=7.;
+                        if check{
                             let mut checked=on;
-                            if ui.add_enabled(plugin(r.source).release_supported(),egui::Checkbox::without_text(&mut checked)).changed(){
+                            let response=entry.add_enabled(!busy,egui::Checkbox::without_text(&mut checked)).on_hover_text("勾选以检查并释放本机原件");
+                            response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,!busy&&entry.is_enabled(),checked,format!("勾选 {}",r.title())));
+                            if response.changed(){
                                 if checked{l.marked.insert(r.id.clone());}else{l.marked.remove(&r.id);}
                             }
-                            if ui.is_rect_visible(egui::Rect::from_min_size(ui.next_widget_position(),vec2(30.,30.)))&&preview::supported_picture(r)&&r.bytes<=512*1024*1024{
-                                visible.push(i);
-                            }
-                            l.thumbnails.draw(ui,r);
-                            let names=ui.vertical(|ui|{
-                                ui.spacing_mut().item_spacing.y=2.;
-                                ui.add(Label::new(RichText::new(file_title(r)).strong().size(14.)).truncate());
-                                ui.add(Label::new(caption(format!("{}  ·  {}  ·  {}",date(r.stamp.mtime).split(' ').next().unwrap_or(""),human(r.bytes),l.index.availability[i].label()))).truncate());
-                            });
-                            let area=ui.interact(names.response.rect,ui.id().with("record"),egui::Sense::click()).on_hover_text(r.title()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            area.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,true,active,r.title()));
-                            if area.clicked(){l.chosen=Some(r.id.clone());}
-                            if area.double_clicked()&&can_preview{request=Some(OperationKind::Preview(r.clone()));}
-                        });
+                        }
+                        if entry.is_rect_visible(rect)&&preview::supported_picture(r)&&r.bytes<=512*1024*1024{visible.push(i);}
+                        l.thumbnails.draw(&mut entry,r);
+                        let mut names=entry.new_child(egui::UiBuilder::new().max_rect(entry.available_rect_before_wrap().shrink2(vec2(0.,3.))).layout(egui::Layout::top_down(Align::Min)));
+                        names.spacing_mut().item_spacing.y=3.;
+                        names.add(Label::new(RichText::new(file_title(r)).size(14.5).color(if active{LEAF}else{INK})).selectable(false).truncate());
+                        let presence=l.index.availability[i];
+                        names.add(Label::new(caption(format!("{}  ·  {}  ·  {}",date(r.stamp.mtime).split(' ').next().unwrap_or(""),human(r.bytes),presence.label())).size(12.5)).selectable(false).truncate());
                     });
-                });
-            }
-            list.add_space(5.);
-            paginate(list,l.results.len(),&mut l.page);
+                }
+            });
             let side=&mut columns[1];
-            if let Some(&i)=l.results.iter().find(|&&i|Some(&l.index.items[i].id)==l.chosen.as_ref()){
-                let r=&l.index.items[i];
+            let i=l.results[selected];
+            let r=&l.index.items[i];
+            ScrollArea::vertical().max_height(h).auto_shrink([false,true]).id_salt(("inspector",&r.id)).show(side,|side|{
                 full(side,|ui|{
-                    ui.horizontal(|ui|{mark(ui,r.source,32.);ui.label(title(r.source.label()));pill(ui,r.media().label(),false);});
-                    ui.add(Label::new(RichText::new(r.title()).size(16.).strong()).wrap());
-                    ui.label(caption(format!("{}    ·    {}",human(r.bytes),l.index.availability[i].label())));
-                    ui.label(caption(format!("修改于  {}\n归档于  {}",date(r.stamp.mtime),date((r.archived as i64).saturating_add(APPLE_EPOCH)))));
-                    ui.collapsing("原始路径与校验信息",|ui|{
-                        for path in &r.paths{ui.label(caption(path));}
-                        if let Some(m)=&r.migration{for path in &m.paths{ui.label(caption(path));}}
-                        if let Some(s)=&r.session{ui.label(&s.id);if let Some(project)=&s.project{ui.label(caption(project));}}
-                        ui.label(caption("SHA-256"));ui.add(Label::new(RichText::new(&r.sha256).monospace()).wrap());
-                        ui.horizontal_wrapped(|ui|{
-                            if ui.button("复制原相对路径").clicked(){ui.ctx().copy_text(r.paths.join("\n"));}
-                            if ui.button("复制 SHA-256").clicked(){ui.ctx().copy_text(r.sha256.clone());}
-                            if ui.button("复制记录 ID").clicked(){ui.ctx().copy_text(r.id.clone());}
-                        });
+                    ui.horizontal(|ui|{
+                        mark(ui,r.source,32.);
+                        ui.label(title(r.source.label()));
+                        pill(ui,r.media().label(),false);
+                        right(ui,|ui|{ui.label(caption(format!("{} / {}",selected+1,l.results.len())));});
                     });
-                    ui.separator();
+                    ui.add(Label::new(title(r.title()).size(15.)).wrap());
+                    let presence=l.index.availability[i];
                     ui.horizontal_wrapped(|ui|{
-                        if ui.add_enabled(can_preview,primary("预览")).on_hover_text("下载到临时目录并校验，也可以按空格键").clicked()||
-                            can_preview&&!ui.ctx().wants_keyboard_input()&&ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Space)){
+                        ui.label(caption(human(r.bytes)));
+                        let tone=match presence{Presence::Original|Presence::Restored=>LEAF,Presence::Missing=>SOFT,_=>WARN};
+                        status(ui,presence.label(),tone);
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        let tip=if live{"下载到临时目录并校验，也可以按空格键"}else{"仅查看已校验的缓存，未缓存时请先连接归档"};
+                        if ui.add_enabled(can_preview,primary(if live{"预览"}else{"查看缓存"})).on_hover_text(tip).clicked(){
                             request=Some(OperationKind::Preview(r.clone()));
                         }
-                        if ui.add_enabled(!busy,egui::Button::new("放回原位")).clicked(){request=Some(OperationKind::Restore(r.clone(),None));}
-                        if ui.add_enabled(!busy,egui::Button::new("另存为…")).clicked()&&let Some(folder)=rfd::FileDialog::new().set_title("选择导出文件夹，已有同名文件将保留").pick_folder(){
-                            request=Some(OperationKind::Restore(r.clone(),Some(folder)));
+                        if live{
+                            if ui.add_enabled(!busy,egui::Button::new("放回原位")).on_hover_text("核对内容后恢复到原路径，保留已有的不同文件").clicked(){request=Some(OperationKind::Restore(r.clone(),None));}
+                            if ui.add_enabled(!busy,egui::Button::new("另存为…")).clicked()&&let Some(folder)=rfd::FileDialog::new().set_title("选择导出文件夹，已有同名文件将保留").pick_folder(){
+                                request=Some(OperationKind::Restore(r.clone(),Some(folder)));
+                            }
+                            if ui.add_enabled(!busy,egui::Button::new(if p.backend.direct(){"核对网盘"}else{"核对归档"})).on_hover_text("读取整份归档，核对长度和 SHA-256").clicked(){request=Some(OperationKind::Verify(r.clone()));}
                         }
-                        if ui.add_enabled(!busy,egui::Button::new("核对网盘")).clicked(){request=Some(OperationKind::Verify(r.clone()));}
-                        if ui.add_enabled(!busy,egui::Button::new("清理预览")).clicked(){trim=Some(r.clone());}
-                        if r.source==Source::Wechat&&r.media()==Media::Document&&ui.add_enabled(!busy,egui::Button::new("关联微信原卡片…")).clicked(){bind=Some(r.clone());}
+                        if ui.add_enabled(!busy,egui::Button::new("清理预览")).on_hover_text("只移除这份文件未编辑的预览副本").clicked(){trim=Some(r.clone());}
+                        if r.source==Source::Wechat&&r.media()==Media::Document{
+                            let linked=self.settings.wechat.iter().any(|b|b.id==r.id&&b.target==r.target);
+                            let allowed=can_open(r.name())&&r.paths.len()==1&&r.migration.is_none();
+                            if ui.add_enabled(!busy&&allowed,egui::Button::new(if linked{"编辑微信关联…"}else{"关联微信原卡片…"})).on_disabled_hover_text("仅支持单一路径、可安全打开的微信原始文档，其他文件可手动取回").clicked(){bind=Some(r.clone());}
+                        }
                     });
                     if r.source.session(){ui.label(caption("恢复前请先结束正在写入的会话。应用索引保持原状。"));}
                     if r.name().ends_with(".dat"){ui.label(caption("微信专用图片请放回原位后在微信里查看。"));}
-                    if l.index.availability[i]==Presence::Changed{ui.label(caption("本机文件与清单的时间或文件标识不同。放回前将校验内容，保留不同的原件。"));}
+                    if presence==Presence::Changed{ui.label(caption("文件信息有变化，放回前将校验内容，保留不同的本机原件。"));}
+                    ui.separator();
+                    ui.label(caption(format!("修改于  {}\n归档于  {}",date(r.stamp.mtime),date((r.archived as i64).saturating_add(APPLE_EPOCH)))));
+                    ui.collapsing("原始路径与校验信息",|ui|{
+                        for path in &r.paths{ui.add(Label::new(caption(path)).wrap());}
+                        if let Some(m)=&r.migration{for path in &m.paths{ui.add(Label::new(caption(path)).wrap());}}
+                        if let Some(s)=&r.session{ui.add(Label::new(&s.id).wrap());if let Some(project)=&s.project{ui.add(Label::new(caption(project)).wrap());}}
+                        ui.label(caption("SHA-256"));
+                        ui.add(Label::new(RichText::new(&r.sha256).monospace().size(12.)).wrap());
+                        ui.horizontal_wrapped(|ui|{
+                            let mut copied=false;
+                            if ui.button("复制原相对路径").clicked(){ui.ctx().copy_text(r.paths.join("\n"));copied=true;}
+                            if ui.button("复制 SHA-256").clicked(){ui.ctx().copy_text(r.sha256.clone());copied=true;}
+                            if ui.button("复制记录 ID").clicked(){ui.ctx().copy_text(r.id.clone());copied=true;}
+                            if copied{self.copied_at=Some(Instant::now());}
+                        });
+                    });
                 });
-            }else{
-                full(side,|ui|row(ui,"选择一份文件","点文件名检查原路径。按 ⌘F 搜索，回车选中第一项，空格预览。勾选框仅用于批量释放。"));
-            }
-            if !l.marked.is_empty(){
-                full(side,|ui|{
-                    let can=p.backend.direct()&&l.index.bad==0&&l.index.pending.is_empty();
-                    if !can{note(ui,true,"需要直连服务器，并先处理异常清单和待恢复的操作。");}
-                    if ui.add_enabled(can&&!busy,egui::Button::new(RichText::new(format!("检查并释放 {} 项…",l.marked.len())).color(WARN))).clicked(){
-                        let items=l.index.items.iter().filter(|r|l.marked.contains(&r.id)).cloned().collect();
-                        self.dialog=Some(Dialog::Release{items,external:None,agree:false});
-                    }
-                });
-            }
-            if side.add_enabled(!busy,egui::Button::new("清理到期预览")).clicked(){request=Some(OperationKind::Trim);}
+                side.label(caption("↑ ↓ 选择文件    空格或双击预览    ⌘F 搜索"));
+            });
         });
         if let Some(r) = l.thumbnails.next(
             ui.ctx(),
@@ -716,5 +936,37 @@ impl Desktop {
             false
         })
         .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn release_selection_excludes_missing_and_unmanaged_files() {
+        let mut policy = Policy::default();
+        let src = Source::Wechat;
+        assert!(!eligible(&policy, src, Presence::Original, false));
+        policy.sources.insert(src);
+        assert!(eligible(&policy, src, Presence::Original, false));
+        assert!(eligible(&policy, src, Presence::Restored, false));
+        assert!(!eligible(&policy, src, Presence::Changed, true));
+        assert!(!eligible(&policy, src, Presence::Inaccessible, false));
+        assert!(!eligible(&policy, src, Presence::Missing, false));
+        policy.sources.insert(Source::Outlook);
+        assert!(!eligible(
+            &policy,
+            Source::Outlook,
+            Presence::Original,
+            false
+        ));
+    }
+    #[test]
+    fn date_filter_allows_open_bounds_but_not_reversed_or_invalid_dates() {
+        assert!(days("", "2026-09-10").unwrap().0.is_none());
+        assert!(days("2026-09-10", "").unwrap().1.is_none());
+        assert!(days("2026-09-10", "2026-09-10").is_ok());
+        assert!(days("2026-09-10", "2026-09-09").is_err());
+        assert!(days("2026-02-30", "").is_err());
     }
 }

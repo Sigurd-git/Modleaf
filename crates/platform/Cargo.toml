@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 keychain = ["dep:security-framework"]
+app-icons = ["objc2-app-kit/NSImage", "objc2-app-kit/NSImageRep", "objc2-app-kit/NSGraphicsContext", "objc2-app-kit/objc2-core-graphics", "objc2-foundation/NSDictionary"]
 
 [dependencies]
 anyhow = "1"

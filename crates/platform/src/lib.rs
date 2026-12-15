@@ -13,6 +13,13 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MainTimer;
 
+/// Resolve an installed app's icon through Launch Services, without launching it.
+#[cfg(all(target_os = "macos", feature = "app-icons"))]
+pub fn application_icon(bundle: &str) -> Option<Vec<u8>> {
+    validate_bundle(bundle).ok()?;
+    macos::app_icon_png(bundle)
+}
+
 /// Check for a non-terminated application with this bundle identifier.
 /// This API never opens the application.
 pub fn is_running(bundle: &str) -> Result<bool> {

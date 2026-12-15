@@ -402,15 +402,15 @@ pub fn scaffold(directory: &Path, id: &str, target: &str) -> Result<()> {
         name: "Local Text Tools".to_owned(),
         version: "1.0.0".to_owned(),
         target: target.to_owned(),
-        description: "Compact blank lines or deduplicate lines in user-provided text.".to_owned(),
+        description: "整理输入的文本，合并连续空行或删除重复行。".to_owned(),
         actions: vec![
             Action {
                 id: "compact".to_owned(),
-                label: "Compact blank lines".to_owned(),
+                label: "合并空行".to_owned(),
             },
             Action {
                 id: "unique".to_owned(),
-                label: "Remove duplicate lines".to_owned(),
+                label: "按行去重".to_owned(),
             },
         ],
     };
@@ -458,8 +458,10 @@ modleaf-sdk = { path = "sdk" }
 "#;
 const EXAMPLE_README: &str = "# Modleaf local plug-in
 
-Build with `cargo build --offline` after caching the Rust SDK's serde dependencies.
-Install `modleaf.json` with `target/debug/modleaf-local-plugin` in Modleaf.
+From this folder run `cargo build --release`. When dependencies are cached,
+you can add `--offline`. In Modleaf open 开发工具 → 安装本地插件 and select
+`modleaf.json` and `target/release/modleaf-local-plugin`.
+Review the manifest, program and fingerprint before installation.
 The two actions transform only the text supplied for that invocation.
 ";
 

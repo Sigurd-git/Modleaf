@@ -68,7 +68,7 @@ impl Settings {
             if p.policy.sources.contains(&Source::Wechat) {
                 ensure!(
                     !wechat,
-                    "微信只能启用一个归档位置，请先停用原位置的微信插件"
+                    "微信只能加入一份备份计划，请先在原位置取消勾选微信并保存"
                 );
                 wechat = true;
             }

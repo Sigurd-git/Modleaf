@@ -118,6 +118,22 @@ impl Session {
         Some((focused, frame))
     }
 
+    fn incomplete_frame(&mut self, at: Instant, frames: &[Window]) {
+        let source = self
+            .source
+            .as_ref()
+            .filter(|_| self.active.is_none() && only_front_running() == Some(self.process))
+            .map(|main| main.cg);
+        self.history.incomplete_frame(
+            at,
+            frames.iter().map(|frame| (frame.id, frame.on_screen)),
+            source,
+        );
+        if source.is_none() {
+            self.interrupt();
+        }
+    }
+
     fn poll(&mut self, chat: &str) -> Option<Hit> {
         let at = Instant::now();
         let budget = Budget::new(self.process);
@@ -131,17 +147,17 @@ impl Session {
             return None;
         }
         let list = self.app.nodes("AXWindows", WINDOW_LIMIT, &budget);
-        let focused = self.read_focus(&budget, &frames);
         let Some(list) = list.filter(|list| !list.is_empty()) else {
             trace("ax-list");
-            self.interrupt();
-            self.history.observe(
-                at,
-                frames.iter().map(|frame| (frame.id, frame.on_screen)),
-                None,
-            );
+            self.incomplete_frame(at, &frames);
             return None;
         };
+        let focused = self.read_focus(&budget, &frames);
+        if budget.remaining().is_none() {
+            trace("focus-timeout");
+            self.incomplete_frame(at, &frames);
+            return None;
+        }
         let focused =
             focused.filter(|(ax, _)| list.iter().filter(|window| *window == ax).count() == 1);
 

@@ -77,6 +77,14 @@ fn alternate(
 }
 
 fn exercise(case: &str, endpoint: &str, root: &str, disk: &Path, keys: Option<PathBuf>) {
+    let mut probe = alternate(case, endpoint, root, keys.clone(), None, "fixture-only");
+    assert!(
+        !probe
+            .probe()
+            .unwrap_or_else(|e| panic!("{case} new location probe: {e:#}"))
+    );
+    assert!(!disk.join(DIRECTORY).exists(), "probe wrote to {case}");
+    drop(probe);
     let catalog = disk
         .join(DIRECTORY)
         .join("harborleaf-transfer-v1")
@@ -101,6 +109,11 @@ fn exercise(case: &str, endpoint: &str, root: &str, disk: &Path, keys: Option<Pa
     fs::write(pending.join("pending-test"), b"unfinished").unwrap();
 
     let mut transfer = alternate(case, endpoint, root, keys.clone(), None, "fixture-only");
+    assert!(
+        transfer
+            .probe()
+            .unwrap_or_else(|e| panic!("{case} probe: {e:#}"))
+    );
     transfer
         .prepare()
         .unwrap_or_else(|e| panic!("{case} prepare: {e:#}"));

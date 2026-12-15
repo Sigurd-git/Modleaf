@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "modleaf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -15,7 +15,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd", "dep:image","dep:modleaf-package"]
+desktop = ["dep:eframe", "dep:rfd", "dep:image", "dep:modleaf-package", "modleaf-platform/app-icons"]
 
 [dependencies]
 modleaf-sdk = { path = "crates/sdk" }

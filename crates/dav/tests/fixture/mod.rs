@@ -16,11 +16,19 @@ pub(super) const RECORD: &str = "records/12345678-1234-4234-8234-1234567890AB.js
 
 const AUTH: &str = "Basic dGVzdDpmaXh0dXJl";
 
+pub(super) struct PropfindReply {
+    pub(super) status: &'static str,
+    pub(super) body: String,
+    pub(super) location: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) directories: BTreeSet<String>,
     pub(super) files: HashMap<String, Vec<u8>>,
     pub(super) requests: Vec<(String, String, bool)>,
+    pub(super) propfind_requests: Vec<(String, String)>,
+    pub(super) propfind_replies: HashMap<String, PropfindReply>,
     pub(super) permit_overwrite: bool,
     pub(super) corrupt_uploads: bool,
     pub(super) unsupported_move: bool,
@@ -92,7 +100,8 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>) {
     }
     let mut words = line.split_whitespace();
     let method = words.next().unwrap().to_string();
-    let path = words.next().unwrap().trim_end_matches('/').to_string();
+    let raw_path = words.next().unwrap().to_string();
+    let path = raw_path.trim_end_matches('/').to_string();
     let mut headers = HashMap::new();
     loop {
         line.clear();
@@ -123,6 +132,19 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>) {
     match method.as_str() {
         "PROPFIND" => {
             assert!(input.starts_with(b"<?xml"));
+            state
+                .propfind_requests
+                .push((raw_path.clone(), headers["depth"].clone()));
+            if let Some(reply) = state.propfind_replies.get(&raw_path) {
+                response(
+                    &mut stream,
+                    reply.status,
+                    reply.body.as_bytes(),
+                    reply.location.as_deref(),
+                    false,
+                );
+                return;
+            }
             if !state.directories.contains(&path) {
                 response(&mut stream, "404 Not Found", b"", None, false);
                 return;
@@ -238,7 +260,7 @@ fn immediate_child(parent: &str, path: &str) -> bool {
         .is_some_and(|suffix| !suffix.contains('/'))
 }
 
-fn row(href: &str, collection: bool) -> String {
+pub(super) fn row(href: &str, collection: bool) -> String {
     let resource_type = if collection { "<D:collection/>" } else { "" };
     format!(
         "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype>{resource_type}</D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"

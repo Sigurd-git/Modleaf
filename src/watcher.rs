@@ -29,6 +29,10 @@ impl Watcher {
             "请先启用微信点开取回"
         );
         ensure!(
+            !s.roots.contains_key(&Source::Wechat),
+            "自定义微信目录只能手动取回。请在插件中心检查微信目录。"
+        );
+        ensure!(
             leaf_wx_observer::trusted(),
             "请在系统设置的「隐私与安全性」中允许 Modleaf 使用辅助功能"
         );
@@ -41,6 +45,10 @@ impl Watcher {
             active: None,
             last: None,
         })
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn target(&self) -> Option<&str> {
+        self.active.as_ref().map(|r| r.binding.target.as_str())
     }
     pub fn progress(&self) -> Option<Progress> {
         self.active

@@ -148,10 +148,34 @@ impl Drop for ImageDestination {
     }
 }
 
+#[cfg(feature = "app-icons")]
+pub(crate) fn app_icon_png(bundle: &str) -> Option<Vec<u8>> {
+    MainThreadMarker::new()?;
+    autoreleasepool(|_| {
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let url = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))?;
+        let path = url.path()?;
+        let icon = ws.iconForFile(&path);
+        let mut rect = objc2_foundation::NSRect::new(
+            objc2_foundation::NSPoint::new(0., 0.),
+            NSSize::new(96., 96.),
+        );
+        // SAFETY: the proposed rectangle is initialized and valid for the call.
+        let image = unsafe { icon.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+        // SAFETY: Retained keeps the CGImage alive until encoding is complete.
+        unsafe { encode_image(Retained::as_ptr(&image).cast(), 1024) }.ok()
+    })
+}
+
 fn encode(rep: &QLThumbnailRepresentation, edge: u32) -> Result<Vec<u8>> {
-    let image = rep.cg_image();
-    ensure!(!image.is_null(), "macOS returned an empty thumbnail");
     // SAFETY: The callback retains rep throughout this function, so its CGImage is live.
+    unsafe { encode_image(rep.cg_image(), edge) }
+}
+
+/// The caller keeps a non-null Core Graphics image alive for the duration of the call.
+unsafe fn encode_image(image: *const CGImage, edge: u32) -> Result<Vec<u8>> {
+    ensure!(!image.is_null(), "macOS returned an empty thumbnail");
+    // SAFETY: The caller keeps the CGImage reference alive.
     let (width, height) = unsafe { (CGImageGetWidth(image), CGImageGetHeight(image)) };
     ensure!(
         width != 0 && height != 0 && width <= edge as usize && height <= edge as usize,

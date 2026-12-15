@@ -20,9 +20,10 @@ const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Modleaf</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSLocalNetworkUsageDescription</key><string>用来连接你指定的局域网存储，测试连接、备份和取回文件。Modleaf 不会扫描其他设备。</string>
   <key>NSAccessibilityUsageDescription</key><string>如果您启用了需要辅助功能权限的插件，Modleaf 会使用此权限访问所选应用的界面，以执行您请求的操作。</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -43,8 +44,8 @@ fn run() -> Result<()> {
     );
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 2,
-        "usage: modleaf-package <arm64-executable> <output.app>"
+        matches!(args.len(), 2 | 3),
+        "usage: modleaf-package <arm64-executable> <output.app> [text-utils]"
     );
     let input = Path::new(&args[0]);
     let output = Path::new(&args[1]);
@@ -61,7 +62,7 @@ fn run() -> Result<()> {
             output.display()
         )
     })?;
-    if let Err(error) = assemble(&output, input) {
+    if let Err(error) = assemble(&output, input, args.get(2).map(Path::new)) {
         return Err(error.context(format!(
             "an incomplete bundle may remain at {}",
             output.display()
@@ -142,7 +143,7 @@ fn allowed_output_parent(path: &Path) -> bool {
         })
 }
 
-fn assemble(bundle: &Path, input: &Path) -> Result<()> {
+fn assemble(bundle: &Path, input: &Path, example: Option<&Path>) -> Result<()> {
     let contents = bundle.join("Contents");
     let executables = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -160,7 +161,28 @@ fn assemble(bundle: &Path, input: &Path) -> Result<()> {
     drop(target);
     validate_macho(&mut File::open(&program)?).context("validate packaged executable")?;
     make_executable(&program)?;
-    write_new(&contents.join("Info.plist"), INFO_PLIST.as_bytes())?;
+    if let Some(example) = example {
+        let mut file = File::open(example).context("open Text Tools executable")?;
+        ensure!(
+            file.metadata()?.len() <= 128 * 1024 * 1024,
+            "oversized example executable"
+        );
+        validate_macho(&mut file)?;
+        let example_program = executables.join("text-utils");
+        fs::copy(example, &example_program)?;
+        validate_macho(&mut File::open(&example_program)?)?;
+        make_executable(&example_program)?;
+        codesign(
+            &["--force", "--sign", "-", "--timestamp=none"],
+            &example_program,
+        )?;
+        write_new(
+            &resources.join("modleaf.json"),
+            include_bytes!("../../../examples/text-utils/modleaf.json"),
+        )?;
+    }
+    let info = INFO_PLIST.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+    write_new(&contents.join("Info.plist"), info.as_bytes())?;
     let (icns, png) = bundle_icons()?;
     write_new(&resources.join("AppIcon.icns"), &icns)?;
     write_new(&resources.join("AppIcon.png"), &png)?;

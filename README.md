@@ -9,8 +9,16 @@ Modleaf is a Rust plugin host for macOS. Build a local tool, install it for a sp
 ## 从哪里开始
 
 - **想用现成的插件**　打开「插件中心」，点应用旁的「管理」。内置插件可以逐个停用。开启插件并不会自动备份。
-- **想写自己的插件**　在「开发工具」生成 Rust 工程，或试试 [Text Tools](examples/text-utils)。示例能对手动输入的文字按行去重、合并空行，无需配置网盘。见 [插件开发指南](docs/PLUGINS.md)。
+- **想写自己的插件**　在「开发工具」生成 Rust 工程，或在「插件中心 → 本地插件」预览并安装随包提供的 [Text Tools](examples/text-utils)。示例能对手动输入的文字按行去重、合并空行，无需配置网盘。见 [插件开发指南](docs/PLUGINS.md)。
 - **以前用过 Harborleaf**　打开「存储位置 → 导入 Harborleaf → 导入清单」。原来的本机记录、网盘文件和外接盘副本都会保留。详见 [迁移、取回与故障恢复](docs/ARCHIVE.md)。
+
+### 第一次备份
+
+1. 在「存储位置」选择独立的本地文件夹或连接服务器。点击「测试连接」检查地址和访问权限。登录专用密码可选「仅本次使用」，退出后清除。
+2. 在「备份计划」勾选应用、文件类型和时间范围。点「仅扫描」核对数量和大小，再保存计划并点「备份一次」。原件会留在本机。
+3. 到「归档文件」搜索文件。选中后按空格预览，点「核对归档」校验内容，或用「另存为…」导出副本。
+
+用 ⌘1 到 ⌘7 按侧栏顺序切换页面，⌘R 刷新。在归档页按 ⌘F 搜索，按回车进入结果，用方向键选择，按空格或双击预览，按 Esc 退出预览。连接失败时点提示里的处理按钮，或回到「存储位置」查看上次检查结果。
 
 ## 内置插件
 
@@ -31,7 +39,7 @@ Modleaf is a Rust plugin host for macOS. Build a local tool, install it for a sp
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=14.0
 cargo build --release --locked -p modleaf -p modleaf-package -p text-utils
-target/release/modleaf-package target/release/modleaf dist/Modleaf.app
+target/release/modleaf-package target/release/modleaf dist/Modleaf.app target/release/text-utils
 codesign --verify --strict --deep dist/Modleaf.app
 open dist/Modleaf.app
 ```

@@ -30,6 +30,7 @@ pub(crate) struct History {
     starting: HashMap<u32, Birth>,
     possible: HashMap<u32, Birth>,
     overflowed: bool,
+    incomplete: bool,
 }
 
 impl History {
@@ -42,12 +43,36 @@ impl History {
         self.starting.clear();
     }
 
+    /// The AX window list sometimes stalls while a sheet is animating. Record
+    /// its CG birth once without treating that frame as a focus observation.
+    /// The next poll still needs a complete AX and CG match to claim the hit.
+    pub(crate) fn incomplete_frame(
+        &mut self,
+        now: Instant,
+        windows: impl IntoIterator<Item = (u32, bool)>,
+        foreground_source: Option<u32>,
+    ) {
+        let windows = windows.into_iter().collect::<Vec<_>>();
+        let keep = !self.incomplete
+            && self.main.is_some_and(|main| {
+                foreground_source == Some(main.source)
+                    && windows.contains(&(main.source, true))
+                    && now.saturating_duration_since(main.last) <= MAX_GAP
+            });
+        if !keep {
+            self.interrupt();
+        }
+        self.observe(now, windows, None);
+        self.incomplete = true;
+    }
+
     pub(crate) fn observe(
         &mut self,
         now: Instant,
         windows: impl IntoIterator<Item = (u32, bool)>,
         chat: Option<u32>,
     ) {
+        self.incomplete = false;
         if self.overflowed {
             return;
         }
@@ -309,6 +334,28 @@ mod tests {
         assert!(!history.ax_is_fresh(2, 2, 2));
         assert!(history.claim(2));
         assert!(!history.claim(2));
+    }
+
+    #[test]
+    fn an_ax_timeout_records_the_birth_but_never_renews_the_baseline() {
+        for (source, second_timeout, elapsed, allowed) in [
+            (Some(1), false, 400, true),
+            (Some(1), true, 400, false),
+            (None, false, 400, false),
+            (Some(4), false, 400, false),
+            (Some(1), false, 800, false),
+        ] {
+            let (mut h, t) = ready();
+            let at = t + Duration::from_millis(elapsed);
+            let windows = [(1, true), (2, true), (7, true)];
+            h.incomplete_frame(at, windows, source);
+            if second_timeout {
+                h.incomplete_frame(at + Duration::from_millis(150), windows, source);
+            }
+            h.observe(at + Duration::from_millis(260), windows, None);
+            assert!(!h.ax_is_fresh(7, h.sample, h.sample));
+            assert_eq!(h.ax_is_fresh(2, h.sample, h.sample), allowed);
+        }
     }
 
     #[test]

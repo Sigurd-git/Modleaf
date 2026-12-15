@@ -41,7 +41,10 @@ the normal WeChat controls available.
   It matches a new visible ID to a unique focused Accessibility window by
   geometry. Independent Accessibility history allows its window list to lead
   the Core Graphics transition by one sample. An earlier focused or reused
-  window is rejected.
+  window is rejected. During an animation, a single incomplete AX sample may
+  record a CG window birth while the same process is still foreground. It
+  cannot renew the chat baseline or trigger a request. A second incomplete
+  sample, missing source or foreground change invalidates the transition.
 - Detection reads file card labels only after a new receive panel is
   identified. It restricts card checks to the prior main conversation's
   message area and requires exactly one visible match for the filename and

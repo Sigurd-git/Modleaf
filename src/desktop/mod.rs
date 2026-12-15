@@ -1,9 +1,12 @@
 //! Native window for the plugin host. Long operations run off the UI thread.
+mod feedback;
 #[cfg(target_os = "macos")]
 mod heartbeat;
 mod jobs;
+use feedback::{Fix, HistoryFilter};
 mod library;
 mod locations;
+mod plans;
 mod preview;
 mod thumbnails;
 mod tools;
@@ -68,9 +71,17 @@ enum Dialog {
     Binding(Pairing),
     Preview(Preview),
     Close,
+    Location,
+    Secret,
+    Confirm(locations::Confirm),
 }
+#[derive(Clone)]
 struct Event {
     when: String,
+    page: Page,
+    location: Option<String>,
+    target: Option<String>,
+    fix: Option<Fix>,
     message: String,
     warning: bool,
 }
@@ -89,10 +100,19 @@ struct Desktop {
     updates: Option<mpsc::Receiver<library::Update>>,
     events: VecDeque<Event>,
     show_event: bool,
+    event_since: Instant,
+    event_origin: Option<(Page, Option<String>)>,
+    copied_at: Option<Instant>,
+    history: HistoryFilter,
+    connections: BTreeMap<String, locations::Check>,
+    drafts: BTreeMap<String, (Policy, Policy)>,
+    top_next: bool,
+    interrupted: Option<Dialog>,
     dialog: Option<Dialog>,
     watcher: Option<Watcher>,
     watch_notice: String,
     transient: BTreeMap<String, Zeroizing<String>>,
+    attempt_cache: Option<(String, Option<i64>)>,
     housekeeping: Option<Instant>,
     last_attempt: BTreeMap<String, Instant>,
     last_trim: BTreeMap<String, Instant>,
@@ -150,10 +170,19 @@ impl Desktop {
             updates: None,
             events: VecDeque::new(),
             show_event: false,
+            event_since: Instant::now(),
+            event_origin: None,
+            copied_at: None,
+            history: Default::default(),
+            connections: Default::default(),
+            drafts: Default::default(),
+            top_next: true,
+            interrupted: None,
             dialog: None,
             watcher: None,
             watch_notice: String::new(),
             transient: BTreeMap::new(),
+            attempt_cache: None,
             housekeeping: None,
             last_attempt: BTreeMap::new(),
             last_trim: BTreeMap::new(),
@@ -165,13 +194,79 @@ impl Desktop {
         app
     }
     fn report(&mut self, warning: bool, text: impl Into<String>) {
+        let raw = text.into();
+        let (message, fix) = if warning {
+            feedback::describe(&raw)
+        } else {
+            (raw, None)
+        };
+        self.notify(warning, message, fix);
+    }
+    // A background job or a button on a different card can act on an
+    // unselected location. Only these two pages inherently target selection.
+    fn default_origin(&self) -> (Page, Option<String>) {
+        let target = match self.page {
+            Page::Library | Page::Plans => self.settings.selected.clone(),
+            _ => None,
+        };
+        (self.page, target)
+    }
+    fn report_for(&mut self, p: &Profile, warning: bool, message: impl Into<String>) {
+        self.record(
+            self.page,
+            Some(p.target.clone()),
+            Some(p.label.clone()),
+            warning,
+            message.into(),
+            None,
+        );
+    }
+
+    fn notify(&mut self, warning: bool, message: String, fix: Option<Fix>) {
+        let (page, target) = self
+            .event_origin
+            .clone()
+            .unwrap_or_else(|| self.default_origin());
+        let location = target.as_ref().and_then(|t| {
+            self.settings
+                .profiles
+                .iter()
+                .find(|p| &p.target == t)
+                .map(|p| p.label.clone())
+        });
+        self.record(page, target, location, warning, message, fix);
+    }
+
+    fn record(
+        &mut self,
+        page: Page,
+        target: Option<String>,
+        location: Option<String>,
+        warning: bool,
+        message: String,
+        fix: Option<Fix>,
+    ) {
+        if warning
+            && matches!(
+                fix,
+                Some(Fix::Address | Fix::Login | Fix::Network | Fix::Retry)
+            )
+            && let Some(ref id) = target
+        {
+            self.connections.remove(id);
+        }
         self.events.push_front(Event {
             when: chrono::Local::now().format("%H:%M:%S").to_string(),
-            message: text.into(),
+            message,
             warning,
+            page,
+            target,
+            location,
+            fix,
         });
         self.events.truncate(100);
-        self.show_event = true;
+        self.event_since = Instant::now();
+        self.show_event = self.page != Page::History;
     }
     fn error(&mut self, e: anyhow::Error) {
         self.report(true, format!("{e:#}"))
@@ -179,23 +274,34 @@ impl Desktop {
     fn selected(&self) -> Option<&Profile> {
         self.settings.selected(None).ok()
     }
-    fn reload(&mut self) {
-        match self.state.settings() {
-            Ok(cfg) => self.apply(cfg),
+    fn reload(&mut self) -> bool {
+        self.attempt_cache = None;
+        let settings_ok = match self.state.settings() {
+            Ok(cfg) => {
+                self.apply(cfg);
+                true
+            }
             Err(e) => {
                 self.watcher = None;
                 self.settings = Settings::default();
+                self.transient.clear();
+                self.library = Library::default();
                 self.error(e);
+                false
             }
-        }
-        self.refresh_plugins();
+        };
+        self.refresh_plugins() && settings_ok
     }
-    fn refresh_plugins(&mut self) {
+    fn refresh_plugins(&mut self) -> bool {
         match Runtime::new(&self.state.data).list() {
-            Ok(items) => self.plugins = items,
+            Ok(items) => {
+                self.plugins = items;
+                true
+            }
             Err(e) => {
                 self.plugins.clear();
-                self.error(e)
+                self.error(e);
+                false
             }
         }
     }
@@ -204,12 +310,40 @@ impl Desktop {
             self.library = Library::default();
         }
         if self.settings.selected != cfg.selected
-            || self.settings.selected(None).ok() != cfg.selected(None).ok()
+            || self.selected().map(|p| &p.policy) != cfg.selected(None).ok().map(|p| &p.policy)
         {
-            self.policy = cfg
-                .selected(None)
-                .map(|p| p.policy.clone())
-                .unwrap_or_default();
+            if self.settings.selected != cfg.selected
+                && let Some(old) = self.selected().cloned()
+                && old.policy != self.policy
+            {
+                self.drafts
+                    .insert(old.target, (old.policy, self.policy.clone()));
+            }
+            let mut resume = false;
+            self.policy = if let Ok(p) = cfg.selected(None) {
+                if let Some((base, draft)) = self.drafts.remove(&p.target)
+                    && base == p.policy
+                {
+                    resume = true;
+                    draft
+                } else {
+                    p.policy.clone()
+                }
+            } else {
+                Policy::default()
+            };
+            if resume {
+                self.report(false, "已恢复这个位置尚未保存的备份设置");
+            }
+        }
+        self.drafts
+            .retain(|id, _| cfg.profiles.iter().any(|p| p.target == *id));
+        self.connections.retain(|id, _| {
+            cfg.profiles.iter().any(|p| p.target == *id)
+                && cfg.remembered.contains(id) == self.settings.remembered.contains(id)
+        });
+        if self.settings.disabled != cfg.disabled {
+            self.library.scan = None;
         }
         self.transient
             .retain(|key, _| cfg.profiles.iter().any(|p| p.target == *key));
@@ -239,23 +373,36 @@ impl Desktop {
             self.library.thumbnails.pause();
         }
         self.page = page;
+        self.top_next = true;
         self.selected_source = None;
+        if page == Page::History {
+            self.show_event = false;
+            self.history = Default::default();
+        }
+    }
+    fn manage_source(&mut self, src: Source) {
+        self.navigate(Page::Hub);
+        self.workshop.local_tab = false;
+        self.selected_source = Some(src);
     }
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
-            .exact_width(198.)
+            .exact_width(195.)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(egui::Color32::from_rgb(236, 242, 239))
-                    .inner_margin(Margin::symmetric(14, 19)),
+                    .fill(RAIL)
+                    .inner_margin(Margin::symmetric(13, 16)),
             )
             .show(ctx, |ui| {
+                if self.dialog.is_some() || self.closing {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
-                    ui.image((self.logo.id(), vec2(46., 46.)));
-                    ui.label(RichText::new("Modleaf").strong().size(23.).color(INK));
+                    ui.image((self.logo.id(), vec2(42., 42.)));
+                    ui.label(RichText::new("Modleaf").size(21.).strong().color(INK));
                 });
-                ui.add_space(17.);
+                ui.add_space(12.);
                 for (name, pages) in [
                     ("工作区", &[Page::Hub, Page::Develop][..]),
                     (
@@ -265,93 +412,134 @@ impl Desktop {
                     ("运行", &[Page::History][..]),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.add_space(9.);
-                        ui.label(caption(name));
+                        ui.add_space(7.);
+                        ui.label(RichText::new(name).size(12.5).color(SOFT).strong());
                     });
                     ui.scope(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.;
-                        for p in pages {
-                            if nav(ui, *p, self.page == *p) {
-                                self.navigate(*p);
+                        for page in pages {
+                            if nav(ui, *page, self.page == *page) {
+                                self.navigate(*page);
                             }
                         }
                     });
-                    ui.add_space(12.);
+                    ui.add_space(8.);
                 }
                 ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                     ui.horizontal(|ui| {
+                        ui.add_space(4.);
                         ui.label(caption(concat!("v", env!("CARGO_PKG_VERSION"))));
                         right(ui, |ui| {
                             if ui
-                                .add_enabled(
-                                    !self.busy(),
-                                    egui::Button::new("刷新").small().frame(false),
-                                )
-                                .on_hover_text("重新读取磁盘上的设置与插件")
+                                .add_enabled(!self.busy(), egui::Button::new("刷新").frame(false))
+                                .on_hover_text("重新读取本机设置与插件   ⌘R")
                                 .clicked()
                             {
-                                self.reload();
+                                self.refresh();
                             }
-                        });
+                        })
                     });
                     ui.separator();
-                    let (state, on) = if self.watcher.is_some() {
-                        ("微信取回已开启", true)
+                    let (info, colour) = if self.watcher.is_some() {
+                        ("微信取回已开启", LEAF)
                     } else if self.settings.recall_enabled {
-                        ("微信取回待设置", false)
+                        ("微信取回已暂停", WARN)
                     } else {
-                        ("微信取回已关闭", false)
+                        ("微信取回已关闭", SOFT)
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(state)
-                                    .color(if on { LEAF } else { SOFT })
-                                    .size(13.),
+                    ui.horizontal(|ui| {
+                        ui.add_space(2.);
+                        let (r, _) = ui.allocate_exact_size(vec2(8., 10.), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            r.center(),
+                            3.5,
+                            if self.watcher.is_some() {
+                                BRIGHT
+                            } else {
+                                colour
+                            },
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(info).size(13.).color(colour))
+                                    .frame(false),
                             )
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.navigate(Page::WeChat);
-                    }
+                            .clicked()
+                        {
+                            self.navigate(Page::WeChat);
+                        }
+                    });
                 });
             });
     }
-    fn activity(&mut self, ui: &mut Ui) {
-        heading(
-            ui,
-            "活动记录",
-            "仅保留本次运行中最近 100 条记录，退出后清空。",
-        );
-        if self.events.is_empty() {
-            full(ui, |ui| {
-                row(
-                    ui,
-                    "还没有活动",
-                    "运行插件、导入清单或备份后，结果会显示在这里。",
-                )
-            });
+    fn refresh(&mut self) {
+        if self.busy() {
             return;
         }
-        full(ui, |ui| {
-            for event in &self.events {
-                ui.horizontal_top(|ui| {
-                    ui.label(caption(&event.when));
-                    ui.colored_label(if event.warning { WARN } else { INK }, &event.message);
-                });
-                ui.separator();
+        if self.reload() {
+            self.report(false, "已刷新本机设置和插件");
+        }
+    }
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() || self.closing {
+            return;
+        }
+        use egui::Key::*;
+        for (key, page) in [
+            (Num1, Page::Hub),
+            (Num2, Page::Develop),
+            (Num3, Page::Library),
+            (Num4, Page::Plans),
+            (Num5, Page::WeChat),
+            (Num6, Page::Locations),
+            (Num7, Page::History),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                self.navigate(page);
             }
-        });
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, R)) {
+            self.refresh();
+        }
+        if ctx.input(|i| i.key_pressed(Escape)) && !ctx.wants_keyboard_input() {
+            if self.selected_source.is_some() {
+                self.navigate(Page::Hub);
+            } else {
+                self.show_event = false;
+            }
+        }
     }
     fn bottom(&mut self, ctx: &egui::Context) {
         let visible = self.reader.as_ref().or(self.job.as_ref());
         let progress = visible
             .map(Job::progress)
             .or_else(|| self.watcher.as_ref().and_then(Watcher::progress));
-        if progress.is_none() && (!self.show_event || self.events.is_empty()) {
+        if self.show_event
+            && let Some(event) = self.events.front()
+            && !event.warning
+        {
+            let timeout = Duration::from_secs(6);
+            if self.event_since.elapsed() >= timeout {
+                self.show_event = false;
+            } else {
+                ctx.request_repaint_after(timeout.saturating_sub(self.event_since.elapsed()));
+            }
+        }
+        if self
+            .copied_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            ctx.request_repaint_after(Duration::from_secs(2));
+            egui::TopBottomPanel::bottom("copy").show(ctx, |ui| {
+                ui.label(RichText::new("已复制到剪贴板").color(LEAF));
+            });
+        }
+        if progress.is_none()
+            && (!self.show_event || self.events.is_empty() || self.page == Page::History)
+        {
             return;
         }
+        let mut history = false;
         egui::TopBottomPanel::bottom("activity")
             .frame(
                 Frame::new()
@@ -359,9 +547,17 @@ impl Desktop {
                     .inner_margin(Margin::symmetric(24, 10)),
             )
             .show(ctx, |ui| {
+                if self.dialog.is_some() || self.closing {
+                    ui.disable();
+                }
                 if let Some(p) = progress {
                     ui.horizontal(|ui| {
                         ui.spinner();
+                        if self.closing {
+                            ui.label("正在安全停止，完成后退出…");
+                        } else if visible.is_some_and(|job| job.task.cancelled()) {
+                            ui.label("正在取消…");
+                        }
                         let phase = if p.phase.is_empty() {
                             "处理中"
                         } else {
@@ -381,7 +577,11 @@ impl Desktop {
                             Label::new(caption(p.item)).truncate().halign(Align::Min),
                         );
                         if let Some(j) = visible {
-                            if j.cancelable && ui.button("取消").clicked() {
+                            if j.cancelable
+                                && ui
+                                    .add_enabled(!j.task.cancelled(), egui::Button::new("取消"))
+                                    .clicked()
+                            {
                                 j.task.cancel()
                             }
                         } else if ui.button("取消").clicked()
@@ -401,32 +601,41 @@ impl Desktop {
                     let msg = event.message.clone();
                     let warn = event.warning;
                     ui.horizontal(|ui| {
-                        let color = if warn { WARN } else { LEAF };
-                        if ui
-                            .add_sized(
-                                [ui.available_width() - 46., 23.],
-                                Label::new(RichText::new(&msg).size(14.).color(color))
-                                    .halign(Align::Min)
-                                    .sense(egui::Sense::click())
-                                    .truncate(),
-                            )
-                            .on_hover_text(&msg)
-                            .clicked()
-                        {
-                            self.page = Page::History;
+                        if warn {
+                            badge(ui, "需留意", WARN, CREAM);
+                        } else {
+                            badge(ui, "提示", LEAF, MINT);
                         }
-                        if ui.small_button("关闭").clicked() {
-                            self.show_event = false;
-                        }
+                        left_label(
+                            ui,
+                            ui.available_width() - 156.,
+                            31.,
+                            RichText::new(msg.lines().next().unwrap_or_default())
+                                .size(14.)
+                                .color(if warn { WARN } else { INK }),
+                        )
+                        .on_hover_text(&msg);
+                        right(ui, |ui| {
+                            if ui.button("关闭").clicked() {
+                                self.show_event = false;
+                            }
+                            if ui.button("查看记录").clicked() {
+                                history = true;
+                            }
+                        });
                     });
                 }
             });
+        if history {
+            self.navigate(Page::History);
+        }
     }
 }
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.shortcuts(ctx);
         #[cfg(not(target_os = "macos"))]
         self.tick_watch(ctx);
         if self.closing {
@@ -435,7 +644,10 @@ impl eframe::App for Desktop {
             }
         } else if ctx.input(|i| i.viewport().close_requested()) && self.busy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::Close);
+            if !matches!(self.dialog, Some(Dialog::Close)) {
+                self.interrupted = self.dialog.take();
+                self.dialog = Some(Dialog::Close);
+            }
         }
         self.maintain(ctx);
         self.sidebar(ctx);
@@ -444,33 +656,46 @@ impl eframe::App for Desktop {
             .frame(
                 Frame::new()
                     .fill(PAPER)
-                    .inner_margin(Margin::symmetric(26, 23)),
+                    .inner_margin(Margin::symmetric(24, 21)),
             )
             .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("page", self.page))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        match self.page {
-                            Page::Hub => self.hub(ui),
-                            Page::Develop => self.workshop(ui),
-                            Page::Locations => self.locations(ui),
-                            Page::Plans => self.plans(ui),
-                            Page::Library => self.gallery(ui),
-                            Page::History => self.activity(ui),
-                            Page::WeChat => self.recall_page(ui),
-                        }
-                        ui.add_space(8.);
-                    });
+                if self.dialog.is_some() || self.closing {
+                    ui.disable();
+                }
+                let mut scroll =
+                    ScrollArea::vertical().id_salt(("page", self.page, self.selected_source));
+                if std::mem::take(&mut self.top_next) {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll.auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match self.page {
+                        Page::Hub => self.hub(ui),
+                        Page::Develop => self.workshop(ui),
+                        Page::Locations => self.locations(ui),
+                        Page::Plans => self.plans(ui),
+                        Page::Library => self.gallery(ui),
+                        Page::History => self.activity(ui),
+                        Page::WeChat => self.recall_page(ui),
+                    }
+                    ui.add_space(8.);
+                });
             });
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(90));
         }
         if let Some(mut dialog) = self.dialog.take() {
-            let res = egui::Modal::new(egui::Id::new("review"))
+            let guarded = matches!(
+                dialog,
+                Dialog::Binding(_) | Dialog::Secret | Dialog::Location
+            );
+            let id = egui::Id::new(("review", std::mem::discriminant(&dialog)));
+            let res = egui::Modal::new(id)
+                .area(
+                    egui::Modal::default_area(id).default_height(ctx.content_rect().height() - 32.),
+                )
                 .frame(card().inner_margin(23))
-                .backdrop_color(egui::Color32::from_black_alpha(95))
+                .backdrop_color(egui::Color32::from_black_alpha(68))
                 .show(ctx, |ui| {
                     ui.set_width((ctx.content_rect().width() - 100.).min(
                         if matches!(dialog, Dialog::Preview(_)) {
@@ -479,56 +704,79 @@ impl eframe::App for Desktop {
                             560.
                         },
                     ));
-                    match &mut dialog {
-                        Dialog::Trust {
-                            manifest,
-                            hash,
-                            source,
-                            binary,
-                        } => self.trust(ui, manifest, hash, source, binary),
-                        Dialog::Remove(id) => self.remove_plugin(ui, id),
-                        Dialog::Release {
-                            items,
-                            external,
-                            agree,
-                        } => self.confirm_release(ui, items, external, agree),
-                        Dialog::Binding(b) => self.pair(ui, b),
-                        Dialog::Preview(p) => self.preview(ui, p),
-                        Dialog::Close => {
-                            row(
-                                ui,
-                                "还有进行中的任务",
-                                "退出前将等待安全停止。已经保存的文件会保留。",
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.button("继续运行").clicked() {
-                                    return true;
-                                }
-                                if ui.add(danger("停止后退出")).clicked() {
-                                    if let Some(j) = &self.job
-                                        && j.cancelable
-                                    {
-                                        j.task.cancel()
-                                    }
-                                    if let Some(j) = &self.reader
-                                        && j.cancelable
-                                    {
-                                        j.task.cancel()
-                                    }
-                                    if let Some(w) = &self.watcher {
-                                        w.cancel()
-                                    }
-                                    self.closing = true;
-                                    return true;
-                                }
-                                false
-                            })
-                            .inner
-                        }
+                    let max_height = (ctx.content_rect().height() - 102.).max(290.);
+                    ui.set_max_height(max_height);
+                    if matches!(dialog, Dialog::Location) {
+                        return self.location_editor(ui);
                     }
+                    ScrollArea::vertical()
+                        .id_salt("review-body")
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| match &mut dialog {
+                            Dialog::Location => unreachable!(),
+                            Dialog::Secret => self.password_editor(ui),
+                            Dialog::Confirm(action) => self.confirm_setting(ui, action),
+                            Dialog::Trust {
+                                manifest,
+                                hash,
+                                source,
+                                binary,
+                            } => self.trust(ui, manifest, hash, source, binary),
+                            Dialog::Remove(id) => self.remove_plugin(ui, id),
+                            Dialog::Release {
+                                items,
+                                external,
+                                agree,
+                            } => self.confirm_release(ui, items, external, agree),
+                            Dialog::Binding(b) => self.pair(ui, b),
+                            Dialog::Preview(p) => self.preview(ui, p),
+                            Dialog::Close => {
+                                row(
+                                    ui,
+                                    "还有进行中的任务",
+                                    "退出前将等待安全停止。已经保存的文件会保留。",
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("继续运行").clicked() {
+                                        return true;
+                                    }
+                                    if ui.add(danger("停止后退出")).clicked() {
+                                        if let Some(j) = &self.job
+                                            && j.cancelable
+                                        {
+                                            j.task.cancel()
+                                        }
+                                        if let Some(j) = &self.reader
+                                            && j.cancelable
+                                        {
+                                            j.task.cancel()
+                                        }
+                                        if let Some(w) = &self.watcher {
+                                            w.cancel()
+                                        }
+                                        self.closing = true;
+                                        return true;
+                                    }
+                                    false
+                                })
+                                .inner
+                            }
+                        })
+                        .inner
                 });
-            if !res.inner && !res.should_close() {
+            let close_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let dismiss = if guarded {
+                close_key && !self.busy()
+            } else {
+                res.should_close()
+            };
+            if !res.inner && !dismiss {
                 self.dialog = Some(dialog);
+            } else if matches!(dialog, Dialog::Close) && !self.closing {
+                self.dialog = self.interrupted.take();
+            } else if matches!(dialog, Dialog::Location | Dialog::Secret) {
+                self.storage.clear_private();
             }
         }
     }

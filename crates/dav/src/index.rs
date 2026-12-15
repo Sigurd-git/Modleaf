@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use percent_encoding::percent_decode_str;
 use quick_xml::{events::Event, name::ResolveResult, reader::NsReader};
+use reqwest::StatusCode;
 use url::Url;
 
 #[derive(Default)]
@@ -10,6 +11,7 @@ pub(super) struct Row {
     pub href: String,
     pub collection: bool,
     pub success: bool,
+    pub response_status: Option<StatusCode>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,7 +54,6 @@ pub(super) fn parse(xml: &[u8]) -> Result<Vec<Row>> {
     let mut text = String::new();
     let mut saw_root = false;
     let mut successful_properties = false;
-    let mut response_status = None;
     let mut property_status = None;
     let mut property_collection = false;
     loop {
@@ -74,7 +75,6 @@ pub(super) fn parse(xml: &[u8]) -> Result<Vec<Row>> {
                 match stack.as_slice() {
                     [Multi, Response] => {
                         row = Row::default();
-                        response_status = None;
                         successful_properties = false;
                     }
                     [Multi, Response, PropStat] => {
@@ -98,25 +98,28 @@ pub(super) fn parse(xml: &[u8]) -> Result<Vec<Row>> {
                     }
                     [Multi, Response, Status] => {
                         ensure!(
-                            response_status.is_none(),
+                            row.response_status.is_none(),
                             "duplicate WebDAV response status"
                         );
-                        response_status = Some(success(&text)?);
+                        row.response_status = Some(status_code(&text)?);
                     }
                     [Multi, Response, PropStat, Status] => {
                         ensure!(
                             property_status.is_none(),
                             "duplicate WebDAV property status"
                         );
-                        property_status = Some(success(&text)?);
+                        property_status = Some(status_code(&text)?);
                     }
-                    [Multi, Response, PropStat] if property_status == Some(true) => {
+                    [Multi, Response, PropStat]
+                        if property_status.is_some_and(|status| status.is_success()) =>
+                    {
                         successful_properties = true;
                         row.collection |= property_collection;
                     }
                     [Multi, Response] => {
                         ensure!(!row.href.is_empty(), "missing WebDAV href");
-                        row.success = response_status.unwrap_or(true) && successful_properties;
+                        row.success = row.response_status.is_none_or(|status| status.is_success())
+                            && successful_properties;
                         rows.push(std::mem::take(&mut row));
                         ensure!(rows.len() <= 100_000, "WebDAV listing has too many entries");
                     }
@@ -182,18 +185,18 @@ fn active_text(stack: &[Tag]) -> bool {
     )
 }
 
-fn success(value: &str) -> Result<bool> {
+fn status_code(value: &str) -> Result<StatusCode> {
     let mut words = value.split_whitespace();
     ensure!(
         words.next().is_some_and(|word| word.starts_with("HTTP/")),
         "invalid WebDAV status"
     );
-    let code = words
+    words
         .next()
         .and_then(|word| word.parse::<u16>().ok())
         .filter(|code| (100..=599).contains(code))
-        .ok_or_else(|| anyhow!("invalid WebDAV status"))?;
-    Ok((200..=299).contains(&code))
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or_else(|| anyhow!("invalid WebDAV status"))
 }
 
 fn path(url: &Url) -> Option<Vec<String>> {

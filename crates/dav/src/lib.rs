@@ -7,6 +7,7 @@ mod address;
 mod index;
 #[cfg(test)]
 mod tls_test;
+mod transport;
 
 use address::{Addresses, Key, append, check_public_key};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -27,14 +28,20 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const DAV_PROPERTIES: &str = r#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>"#;
+const DAV_COLLECTION_PROPERTY: &str =
+    r#"<?xml version="1.0"?><propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>"#;
 const XML_LIMIT: u64 = 32 * 1024 * 1024;
+const PROBE_XML_LIMIT: u64 = 64 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const PROPFIND_TIMEOUT: Duration = Duration::from_secs(75);
 const REDIRECT_LIMIT: usize = 5;
 
 pub struct Dav {
@@ -89,6 +96,17 @@ impl Dav {
     /// The original Swift Harborleaf v1 target hash for the same settings.
     pub fn identity(&self) -> String {
         self.addresses.identity.clone()
+    }
+
+    /// Check the endpoint and archive records collection with Depth: 0.
+    /// A missing records collection returns false. No collections are created.
+    pub fn probe(&self) -> Result<bool> {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        if !self.check_collection(&self.addresses.endpoint, deadline)? {
+            return Err(status_error("PROPFIND", StatusCode::NOT_FOUND));
+        }
+        let records = append(&self.addresses.base, "records", true)?;
+        self.check_collection(&records, deadline)
     }
 
     /// Create the archive collections and verify that MOVE cannot overwrite.
@@ -290,7 +308,7 @@ impl Dav {
     fn send(&self, request: RequestBuilder, method: &'static str) -> Result<Response> {
         request
             .send()
-            .map_err(|_| anyhow!("WebDAV {method} did not complete"))
+            .map_err(|error| transport::send_error(method, &error))
     }
 
     fn download_response(&self, mut url: Url) -> Result<Response> {
@@ -319,37 +337,78 @@ impl Dav {
         bail!("too many WebDAV download redirects")
     }
 
-    fn propfind_request(&self, url: &Url, depth: &'static str) -> Result<Response> {
-        self.send(
-            self.request(method(b"PROPFIND"), url.clone(), true)
-                .header("Depth", depth)
-                .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-                .timeout(Duration::from_secs(75))
-                .body(DAV_PROPERTIES),
-            "PROPFIND",
-        )
+    fn propfind_request(
+        &self,
+        url: &Url,
+        depth: &'static str,
+        properties: &'static str,
+        deadline: Instant,
+    ) -> Result<Response> {
+        let send = |target: &Url| {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(transport::failed("PROPFIND", transport::TIMEOUT));
+            }
+            self.send(
+                self.request(method(b"PROPFIND"), target.clone(), true)
+                    .header("Depth", depth)
+                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .timeout(timeout)
+                    .body(properties),
+                "PROPFIND",
+            )
+        };
+        let response = send(url)?;
+        if let Some(target) = collection_redirect(url, &response) {
+            drop(response);
+            return send(&target);
+        }
+        Ok(response)
     }
 
     fn propfind(&self, url: &Url, depth: &'static str) -> Result<Vec<index::Row>> {
-        index_response(self.propfind_request(url, depth)?)
+        index_response(
+            self.propfind_request(
+                url,
+                depth,
+                DAV_PROPERTIES,
+                Instant::now() + PROPFIND_TIMEOUT,
+            )?,
+            XML_LIMIT,
+        )
     }
 
-    fn collection_exists(&self, url: &Url) -> Result<bool> {
-        let response = self.propfind_request(url, "0")?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
+    fn check_collection(&self, url: &Url, deadline: Instant) -> Result<bool> {
+        let response = self.propfind_request(url, "0", DAV_COLLECTION_PROPERTY, deadline)?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(false),
+            StatusCode::MULTI_STATUS => {}
+            status => return Err(status_error("PROPFIND", status)),
         }
-        let found = index_response(response)?
-            .into_iter()
-            .find(|row| index::same_resource(url, &row.href));
-        let row = found.ok_or_else(|| {
-            anyhow!("WebDAV collection response did not describe the requested path")
-        })?;
+        let rows = index_response(response, PROBE_XML_LIMIT)?;
+        let [row] = rows.as_slice() else {
+            bail!("WebDAV collection response did not describe the requested path");
+        };
+        ensure!(
+            index::same_resource(url, &row.href),
+            "WebDAV collection response did not describe the requested path"
+        );
+        if let Some(status) = row.response_status.filter(|status| !status.is_success()) {
+            return if status == StatusCode::NOT_FOUND {
+                Ok(false)
+            } else {
+                Err(status_error("PROPFIND", status))
+            };
+        }
         ensure!(
             row.success && row.collection,
             "WebDAV path is not an accessible collection"
         );
         Ok(true)
+    }
+
+    fn collection_exists(&self, url: &Url) -> Result<bool> {
+        self.check_collection(url, Instant::now() + PROPFIND_TIMEOUT)
     }
 
     fn mkdir(&self, url: &Url) -> Result<()> {
@@ -471,6 +530,14 @@ fn method(method: &'static [u8]) -> Method {
     Method::from_bytes(method).expect("static HTTP method")
 }
 
+fn collection_redirect(url: &Url, response: &Response) -> Option<Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 307 | 308) {
+        return None;
+    }
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    address::trailing_slash_redirect(url, location)
+}
+
 fn client_builder() -> reqwest::blocking::ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
@@ -481,6 +548,7 @@ fn client_builder() -> reqwest::blocking::ClientBuilder {
         .no_zstd()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(6 * 3600))
+        .dns_resolver(Arc::new(transport::SystemResolver))
         .resolve_to_addrs(
             "localhost",
             &[
@@ -562,12 +630,23 @@ fn read_body(response: &mut Response, writer: &mut dyn Write, limit: u64) -> Res
     Ok(written)
 }
 
-fn index_response(mut response: Response) -> Result<Vec<index::Row>> {
+fn index_response(mut response: Response, limit: u64) -> Result<Vec<index::Row>> {
     if response.status() != StatusCode::MULTI_STATUS {
         return Err(status_error("PROPFIND", response.status()));
     }
     check_encoding(&response)?;
+    if let Some(length) = length(&response)? {
+        ensure!(length <= limit, "WebDAV response exceeds the size limit");
+    }
     let mut data = Vec::new();
-    read_body(&mut response, &mut data, XML_LIMIT)?;
+    response
+        .by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| transport::body_error("PROPFIND", &error))?;
+    ensure!(
+        data.len() as u64 <= limit,
+        "WebDAV response exceeds the size limit"
+    );
     index::parse(&data)
 }

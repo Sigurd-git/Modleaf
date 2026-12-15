@@ -176,6 +176,25 @@ pub(super) fn has_user_info(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
+pub(super) fn trailing_slash_redirect(url: &Url, location: &str) -> Option<Url> {
+    if location.contains('\\') || location.chars().any(char::is_control) {
+        return None;
+    }
+    let target = url.join(location).ok()?;
+    let slash_only = if let Some(bare) = url.path().strip_suffix('/') {
+        !bare.ends_with('/') && target.path() == bare
+    } else {
+        target.path().strip_suffix('/') == Some(url.path())
+    };
+    (slash_only
+        && target.scheme() == url.scheme()
+        && target.origin() == url.origin()
+        && !has_user_info(&target)
+        && target.query().is_none()
+        && target.fragment().is_none())
+    .then_some(target)
+}
+
 pub(super) fn append(base: &Url, part: &str, directory: bool) -> Result<Url> {
     let mut url = base.clone();
     {
@@ -235,6 +254,25 @@ pub(super) fn check_public_key(key: &str) -> Result<Key<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_redirect_keeps_the_origin_and_changes_only_one_trailing_slash() {
+        let url = Url::parse("https://host.invalid/dav/").unwrap();
+        let bare = trailing_slash_redirect(&url, "/dav").unwrap();
+        assert_eq!(trailing_slash_redirect(&bare, "/dav/"), Some(url.clone()));
+        for location in [
+            "http://host.invalid/dav",
+            "https://other.invalid/dav",
+            "https://host.invalid:444/dav",
+            "https://user:password@host.invalid/dav",
+            "/dav?secret=true",
+            "/dav#private-fragment",
+            "/dav//",
+            "/elsewhere/",
+        ] {
+            assert!(trailing_slash_redirect(&url, location).is_none());
+        }
+    }
 
     #[test]
     fn foundation_identity_retains_authority_and_component_encoding() {

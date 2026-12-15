@@ -18,7 +18,6 @@ const AX_VALUE_ERROR: u32 = 5;
 const AX_POSITION: u32 = 1;
 const AX_SIZE: u32 = 2;
 const CG_ALL_WINDOWS: u32 = 0;
-const CG_ON_SCREEN_ONLY: u32 = 1;
 const AX_TIMEOUT: f32 = 0.095;
 const SEC_SIGNING_INFORMATION: u32 = 1 << 1;
 const WECHAT_TEAM: &str = "5A4RE8SF68";
@@ -80,6 +79,7 @@ unsafe extern "C" {
     static kCGWindowOwnerPID: CFStringRef;
     static kCGWindowNumber: CFStringRef;
     static kCGWindowBounds: CFStringRef;
+    static kCGWindowIsOnscreen: CFStringRef;
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -553,10 +553,12 @@ pub(super) struct Window {
     pub(super) rect: Rect,
 }
 
-fn window_list(mode: u32, pid: i32) -> Option<Vec<(u32, Rect)>> {
-    // SAFETY: Uses documented options and a zero relative window handle
-    // because neither requested mode takes a relative window.
-    let list = unsafe { CGWindowListCopyWindowInfo(mode, 0) };
+pub(super) fn windows(process: Running, budget: &Budget) -> Option<Vec<Window>> {
+    budget.still_foreground()?;
+    // Capture IDs, visibility and geometry together. Querying the visible
+    // subset separately races with the receive panel's opening animation.
+    // SAFETY: All windows uses no relative window and returns a retained list.
+    let list = unsafe { CGWindowListCopyWindowInfo(CG_ALL_WINDOWS, 0) };
     if list.is_null() {
         return None;
     }
@@ -566,11 +568,12 @@ fn window_list(mode: u32, pid: i32) -> Option<Vec<(u32, Rect)>> {
         return None;
     }
     // SAFETY: CoreGraphics exposes these stable Core Foundation dictionary keys.
-    let (owner, number, bounds) = unsafe {
+    let (owner, number, bounds, visible) = unsafe {
         (
             CFString::wrap_under_get_rule(kCGWindowOwnerPID),
             CFString::wrap_under_get_rule(kCGWindowNumber),
             CFString::wrap_under_get_rule(kCGWindowBounds),
+            CFString::wrap_under_get_rule(kCGWindowIsOnscreen),
         )
     };
     let mut windows = Vec::new();
@@ -585,7 +588,7 @@ fn window_list(mode: u32, pid: i32) -> Option<Vec<(u32, Rect)>> {
         if value(&owner)
             .and_then(|value| value.downcast::<CFNumber>())
             .and_then(|number| number.to_i32())
-            != Some(pid)
+            != Some(process.pid)
         {
             continue;
         }
@@ -600,31 +603,20 @@ fn window_list(mode: u32, pid: i32) -> Option<Vec<(u32, Rect)>> {
             return None;
         }
         if id != 0 {
-            windows.push((id, rect));
-        }
-    }
-    Some(windows)
-}
-
-pub(super) fn windows(process: Running, budget: &Budget) -> Option<Vec<Window>> {
-    budget.still_foreground()?;
-    let all = window_list(CG_ALL_WINDOWS, process.pid)?;
-    let on_screen = window_list(CG_ON_SCREEN_ONLY, process.pid)?;
-    if on_screen.iter().any(|(id, rect)| {
-        !all.iter()
-            .any(|(other_id, other_rect)| id == other_id && rect.near(*other_rect))
-    }) {
-        return None;
-    }
-    Some(
-        all.into_iter()
-            .map(|(id, rect)| Window {
+            // Per CGWindow.h an omitted kCGWindowIsOnscreen means off-screen.
+            let on_screen = match value(&visible) {
+                Some(v) => bool::from(v.downcast::<CFBoolean>()?),
+                None => false,
+            };
+            windows.push(Window {
                 id,
                 rect,
-                on_screen: on_screen.iter().any(|(visible, _)| id == *visible),
-            })
-            .collect(),
-    )
+                on_screen,
+            });
+        }
+    }
+    budget.still_foreground()?;
+    Some(windows)
 }
 
 pub(super) fn matching_window(windows: &[Window], rect: Rect) -> Option<Window> {

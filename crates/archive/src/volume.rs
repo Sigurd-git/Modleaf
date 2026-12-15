@@ -143,7 +143,7 @@ mod macos {
             };
             let value = NonNull::new(value).map(Self);
             ensure!(ok != 0, "无法读取磁盘信息");
-            value.context("系统未提供磁盘身份或连接类型")
+            value.context("无法确认这是独立外接盘。请连接实体硬盘并选择盘内文件夹，暂不释放原件。")
         }
     }
     impl Drop for Cf {

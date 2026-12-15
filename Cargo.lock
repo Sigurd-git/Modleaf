@@ -2060,6 +2060,7 @@ dependencies = [
  "rustls",
  "sha2",
  "tempfile",
+ "tokio",
  "url",
  "uuid",
  "zeroize",
@@ -2284,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "modleaf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2309,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "modleaf-package"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs",

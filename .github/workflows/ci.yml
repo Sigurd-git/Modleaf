@@ -39,7 +39,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           cargo build --locked --release -p modleaf -p modleaf-package -p text-utils
-          target/release/modleaf-package target/release/modleaf dist/Modleaf.app
+          target/release/modleaf-package target/release/modleaf dist/Modleaf.app target/release/text-utils
           codesign --verify --strict --deep --verbose=2 dist/Modleaf.app
           plutil -lint dist/Modleaf.app/Contents/Info.plist
           dist/Modleaf.app/Contents/MacOS/Modleaf --data-dir "$RUNNER_TEMP/modleaf-ci" plugin list

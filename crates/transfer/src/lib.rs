@@ -374,6 +374,16 @@ impl Transfer {
         })
     }
 
+    /// Validate the selected root and check for the archive without creating directories.
+    pub fn probe(&mut self) -> Result<bool> {
+        self.check_root()?;
+        match self.walk("records", false) {
+            Ok(()) => Ok(true),
+            Err(error) if is(&error, Error::Missing) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Create the archive directories beneath an existing configured root.
     pub fn prepare(&mut self) -> Result<()> {
         self.check_root()?;
@@ -386,11 +396,8 @@ impl Transfer {
     /// Includes recognizable damaged entries so callers can report their individual
     /// failures from `get`. A pending-only slot is invisible. No body is trusted here.
     pub fn manifests(&mut self) -> Result<Vec<String>> {
-        self.check_root()?;
-        match self.walk("records", false) {
-            Ok(()) => (),
-            Err(err) if is(&err, Error::Missing) => return Ok(Vec::new()),
-            Err(err) => return Err(err),
+        if !self.probe()? {
+            return Ok(Vec::new());
         }
         let path = self.path("records");
         let mut names = Vec::new();

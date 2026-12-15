@@ -39,6 +39,8 @@ pub enum Command {
     },
     /// 显示归档目标和当前状态
     Profiles,
+    /// 只读测试位置和清单目录。不会上传，也不修改归档
+    Probe,
     /// 在现有文件夹内创建或接入 Modleaf 归档位置
     Folder {
         path: PathBuf,
@@ -404,6 +406,12 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
             }
             print(
                 serde_json::json!({"checked":report.checked,"files":report.candidates.len(),"bytes":report.candidates.iter().map(|r|r.stamp.size).sum::<u64>(),"issues":report.issues}),
+            )
+        }
+        Command::Probe => {
+            let ready = p.probe(&crate::secret(&s, &p)?)?;
+            print(
+                serde_json::json!({"accessible":true,"records_directory":ready,"protocol":p.backend.label()}),
             )
         }
         Command::Backup { source } => show_report(remote()?.backup(source)?),
