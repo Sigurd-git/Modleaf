@@ -511,6 +511,11 @@ pub(super) struct Rect {
 }
 
 impl Rect {
+    pub(super) fn contains(self, point: [f64; 2]) -> bool {
+        self.valid()
+            && (0..2)
+                .all(|i| point[i] >= self.origin[i] && point[i] < self.origin[i] + self.size[i])
+    }
     fn finite(self) -> bool {
         self.origin.into_iter().chain(self.size).all(f64::is_finite)
     }
@@ -632,6 +637,25 @@ pub(super) fn matching_window(windows: &[Window], rect: Rect) -> Option<Window> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn click_must_land_in_the_visible_part_of_the_card() {
+        let chat = super::Rect {
+            origin: [-10., 10.],
+            size: [100., 60.],
+        };
+        let bubble = super::Rect {
+            origin: [-30., 35.],
+            size: [75., 60.],
+        };
+        let visible = chat.intersection(bubble).unwrap();
+        assert!(visible.contains([-10., 35.]));
+        assert!(visible.contains([44., 69.]));
+        assert!(!visible.contains([-11., 46.]));
+        assert!(!visible.contains([0., 70.]));
+        assert!(!visible.contains([45., 36.]));
+        assert!(!visible.contains([0., f64::NAN]));
+    }
+
     #[test]
     fn the_installed_framework_accepts_the_pinned_requirement_syntax() {
         let _requirement = super::Requirement::new().expect("valid Apple requirement");

@@ -18,6 +18,12 @@ pub struct Settings {
     pub remembered: BTreeSet<String>,
     pub wechat: Vec<Binding>,
     pub recall_enabled: bool,
+    /// Explicit opt-in for automatic matches, independent of manual bindings.
+    /// An upgrade must not widen a previously enabled manual-only scope.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub match_cards: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub trusted_chats: BTreeSet<String>,
     pub chat: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +86,14 @@ impl Settings {
         for root in self.roots.values() {
             fs::absolute(root)?;
         }
+        ensure!(
+            self.trusted_chats.iter().all(|title| valid_chat(title)),
+            "请提供完整、非空的聊天标题"
+        );
+        ensure!(
+            !self.match_cards || !self.recall_enabled || !self.trusted_chats.is_empty(),
+            "自动匹配只适用于指定聊天，请先添加聊天"
+        );
         for b in &self.wechat {
             ensure!(
                 ids.contains(&b.target)

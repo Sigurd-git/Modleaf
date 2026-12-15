@@ -1,7 +1,13 @@
 //! WeChat click-to-restore. A local binding carries the user's choice of chat,
 //! account path and content digest. A remote manifest alone never grants it.
+mod index;
+pub use index::*;
+mod local;
+use local::{LocalFiles, aliases};
+mod selection;
 use crate::{files as fs, *};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+pub use selection::*;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -70,10 +76,6 @@ pub fn card_name(disk: &str) -> String {
 fn normalize(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).collect()
 }
-fn names_overlap(disk: &str, card: &str) -> bool {
-    let name = normalize(card);
-    normalize(disk) == name || normalize(&card_name(disk)) == name
-}
 pub fn can_open(name: &str) -> bool {
     component(name)
         && name == name.trim()
@@ -106,6 +108,13 @@ pub fn can_open(name: &str) -> bool {
                 | "aac"
         )
 }
+pub fn valid_chat(title: &str) -> bool {
+    !title.is_empty()
+        && title.len() <= 512
+        && title.trim() == title
+        && !title.chars().any(char::is_control)
+}
+
 impl Binding {
     pub fn for_record(r: &Record, chat: &str, card: &str, size: &str) -> Result<Self> {
         r.validate(&r.target)?;
@@ -120,13 +129,7 @@ impl Binding {
             can_open(r.name()) && can_open(card),
             "此类型不自动打开，请用手动取回"
         );
-        ensure!(
-            chat == chat.trim()
-                && !chat.is_empty()
-                && chat.len() <= 512
-                && !chat.chars().any(char::is_control),
-            "请填写微信中显示的完整聊天名称"
-        );
+        ensure!(valid_chat(chat), "请填写微信中显示的完整聊天名称");
         ensure!(
             r.name() == card || card_name(r.name()) == card,
             "卡片名称与附件不符"
@@ -149,15 +152,6 @@ impl Binding {
     pub fn matches(&self, chat: &str, name: &str, size: &str) -> bool {
         self.chat == chat && self.name == name && self.size == size
     }
-    fn overlaps(&self, r: &Record) -> bool {
-        r.source == Source::Wechat
-            && fits(r.bytes, &self.size)
-            && r.paths.iter().any(|p| {
-                p.rsplit('/')
-                    .next()
-                    .is_some_and(|file| names_overlap(file, &self.name))
-            })
-    }
 }
 impl Settings {
     pub fn bind(&mut self, b: Binding) -> Result<()> {
@@ -177,7 +171,7 @@ impl Settings {
         Ok(())
     }
     pub fn binding(&self, chat: &str, name: &str, size: &str) -> Option<&Binding> {
-        if !self.recall_enabled || self.disabled.contains(&Source::Wechat) || self.chat != chat {
+        if self.match_cards || !self.watches_chat(chat) {
             return None;
         }
         let mut hits = self.wechat.iter().filter(|b| b.matches(chat, name, size));
@@ -186,48 +180,6 @@ impl Settings {
     }
 }
 
-fn local_collision(root: &Path, b: &Binding) -> Result<bool> {
-    let mut found = false;
-    for account in fs::list(root)? {
-        let name = fs::filename(&account)?;
-        if !component(name) {
-            continue;
-        }
-        let info = std::fs::symlink_metadata(&account)?;
-        ensure!(!info.is_symlink(), "微信账号目录有重定向，暂停自动取回");
-        if !info.is_dir() {
-            continue;
-        }
-        let folder = account.join("msg/file");
-        if fs::absent(fs::directory(&folder, false))?.is_none() {
-            continue;
-        }
-        ensure!(
-            !found && name == b.account,
-            "无法唯一确认当前微信账号，请手动取回"
-        );
-        found = true;
-        for month in fs::list(&folder)? {
-            if !component(fs::filename(&month)?) {
-                continue;
-            }
-            let info = std::fs::symlink_metadata(&month)?;
-            ensure!(!info.is_symlink(), "检测到链接目录，请手动取回");
-            if !info.is_dir() {
-                continue;
-            }
-            for file in fs::list(&month)? {
-                if names_overlap(fs::filename(&file)?, &b.name)
-                    && fits(fs::stamp(&file)?.size, &b.size)
-                {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    ensure!(found, "无法验证微信账号目录，请先登录原账号");
-    Ok(false)
-}
 impl State {
     pub fn resolve(&self, s: &Settings, b: &Binding, task: &Task) -> Result<Record> {
         task.check()?;
@@ -235,39 +187,41 @@ impl State {
             s.binding(&b.chat, &b.name, &b.size) == Some(b),
             "卡片未关联或自动取回已关闭"
         );
+        let catalog = index::Cards::load(self, s, task)?;
+        let r = catalog.unique(&b.name, &b.size)?;
+        self.check_card(s, b, r, task)?;
+        Ok(r.clone())
+    }
+    fn check_card(&self, s: &Settings, b: &Binding, r: &Record, task: &Task) -> Result<()> {
         ensure!(
             !s.roots.contains_key(&Source::Wechat),
             "自定义微信目录请手动取回"
         );
-        let r = self.record(&b.target, &b.id)?;
         ensure!(
-            Binding::for_record(&r, &b.chat, &b.name, &b.size)? == *b,
+            Binding::for_record(r, &b.chat, &b.name, &b.size)? == *b,
             "关联信息发生变化，请重新确认"
         );
         ensure!(
-            self.paths(s, &r)?
+            self.paths(s, r)?
                 .iter()
                 .all(|p| matches!(fs::maybe(p), Ok(None))),
             "原件已在本机或路径不可访问"
         );
-        for p in &s.profiles {
-            task.check()?;
-            for other in self.rows(&p.target)? {
-                if b.overlaps(&other) && !(other.target == b.target && other.id == b.id) {
-                    bail!("另有同名且显示大小一致的记录，无法区分。请手动取回")
-                }
-            }
-        }
+        let keys: Vec<_> = aliases(r.name()).collect();
+        let local = LocalFiles::load(
+            &self.source(s, Source::Wechat)?,
+            |k| keys.iter().any(|a| a == k),
+            task,
+        )?;
         ensure!(
-            !local_collision(&self.source(s, Source::Wechat)?, b)?,
+            !local.collision(r, Some(&b.size))?,
             "本机有同名且显示大小相同的附件，保留手动取回"
         );
         ensure!(
             self.pending(&r.target)?.is_empty(),
             "存在未完成的释放操作，请先修复"
         );
-        task.check()?;
-        Ok(r)
+        task.check()
     }
     /// All checks precede connecting to a remote server. No auto-open happens
     /// here. The observer still has to verify that the exact dialog is active.
@@ -277,15 +231,13 @@ impl State {
         let _guard = self.operation(profile)?;
         ensure!(settings == self.settings()?, "设置已变更");
         let row = self.resolve(&settings, b, task)?;
-        let mut archive = self.connect(profile, secret, task)?;
-        let path = archive.restore_locked(&settings, &row, true)?;
-        let stamp = fs::stamp(&path)?;
-        ensure!(
-            stamp.size == row.bytes && stamp.links == 1 && fs::digest(&path, &stamp)? == b.hash,
-            "文件写回后发生变化，已取消打开"
-        );
-        task.check()?;
-        Ok((path, stamp))
+        self.fetch_card(&settings, &row, secret, task, || {
+            ensure!(
+                settings == self.settings()? && self.resolve(&settings, b, task)? == row,
+                "设置或归档已变化，未下载文件"
+            );
+            Ok(())
+        })
     }
     pub fn ready_to_open(&self, b: &Binding, path: &Path, stamp: &Stamp) -> Result<()> {
         let current = self.settings()?;
@@ -311,7 +263,7 @@ mod tests {
     #[test]
     fn renamed_files_and_rounded_sizes_are_ambiguous() {
         assert_eq!(card_name("文档(1).txt"), "文档.txt");
-        assert!(names_overlap("文档 (2).TXT", "文档.txt"));
+        assert!(aliases("文档 (2).TXT").any(|a| a == "文档.txt"));
         assert!(fits(4_194_304, "4.0M") && fits(4_194_305, "4.0M"));
         assert!(!fits(86, "4.0M") && fits(86, "86B"));
         assert!(!fits(86, "87B") && !fits(86, "86KB"));

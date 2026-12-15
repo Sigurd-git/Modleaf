@@ -191,7 +191,9 @@ impl Desktop {
                                     ui.spacing_mut().item_spacing.y = 3.;
                                     ui.label(title(src.label()).size(15.5));
                                     let desc = match src {
-                                        Source::Wechat => "聊天文档、图片和视频，可关联原卡片取回",
+                                        Source::Wechat => {
+                                            "聊天文档、图片和视频，自动匹配原文件卡片"
+                                        }
                                         Source::Whatsapp => "聊天附件和音视频，支持外接盘副本",
                                         Source::Outlook => "归档已导出的附件，保留原件",
                                         Source::Codex => "会话、历史记录与生成的图片",

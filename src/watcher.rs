@@ -1,22 +1,102 @@
-//! Keep Accessibility objects on the main thread and file I/O on a worker.
-//! Only an explicitly bound, newly focused card may start a network request.
+//! The main thread owns accessibility state and decisions. Workers only
+//! inspect the local catalog until explicit consent and a final focus check.
 use anyhow::{Context, Result, ensure};
-use leaf_archive::{Binding, Progress, Settings, Source, Stamp, State, Task};
+use leaf_archive::{CardChoice, Progress, RestoredCard, Settings, Source, State, Task};
 use leaf_wx_observer::{Hit, Observer};
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
+enum Stage {
+    Lookup(mpsc::Receiver<Result<CardChoice>>),
+    Fetch {
+        gate: mpsc::Receiver<mpsc::SyncSender<bool>>,
+        result: mpsc::Receiver<Result<RestoredCard>>,
+    },
+}
 struct Request {
     hit: Hit,
-    binding: Binding,
+    target: Option<String>,
     task: Task,
     progress: Arc<Mutex<Progress>>,
-    result: mpsc::Receiver<Result<(PathBuf, Stamp)>>,
+    stage: Option<Stage>,
     started: Instant,
 }
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.task.cancel();
+    }
+}
+
+impl Request {
+    fn lookup(state: &State, s: &Settings, hit: Hit) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let shared = progress.clone();
+        let task = Task::new(move |p| {
+            if let Ok(mut last) = shared.lock() {
+                *last = p
+            }
+        });
+        task.update("正在本机匹配微信文件", "", 0, 0, 0, 0)?;
+        let data = state.clone();
+        let cfg = s.clone();
+        let worker = task.clone();
+        let (chat, name, size) = (hit.chat.clone(), hit.name.clone(), hit.size.clone());
+        std::thread::Builder::new()
+            .name("wechat-match".into())
+            .spawn(move || {
+                let _ = tx.send(data.match_card(&cfg, &chat, &name, &size, &worker));
+            })?;
+        Ok(Self {
+            hit,
+            target: None,
+            task,
+            progress,
+            stage: Some(Stage::Lookup(rx)),
+            started: Instant::now(),
+        })
+    }
+
+    fn fetch(
+        &self,
+        state: &State,
+        choice: CardChoice,
+        transient: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<Stage> {
+        self.task.update("正在复核微信卡片", "", 0, 0, 0, 0)?;
+        let (tx, result) = mpsc::sync_channel(1);
+        let (verify, gate) = mpsc::sync_channel(1);
+        let data = state.clone();
+        let worker = self.task.clone();
+        std::thread::Builder::new()
+            .name("wechat-recall".into())
+            .spawn(move || {
+                let output = (|| {
+                    worker.check()?;
+                    let cfg = data.settings()?;
+                    let p = cfg.selected(Some(choice.target()))?;
+                    let secret = match transient {
+                        Some(password) => password,
+                        None => crate::stored_secret(&cfg, p)?,
+                    };
+                    data.recall_choice(choice, &secret, &worker, |_| {
+                        // The main thread must see the same live panel AFTER all
+                        // blocking work, including any Keychain prompt and I/O.
+                        let (reply, answer) = mpsc::sync_channel(1);
+                        verify.send(reply).context("本次点击已取消")?;
+                        Ok(answer
+                            .recv_timeout(Duration::from_millis(1250))
+                            .unwrap_or(false))
+                    })
+                })();
+                let _ = tx.send(output);
+            })?;
+        Ok(Stage::Fetch { gate, result })
+    }
+}
+
 pub struct Watcher {
     observer: Observer,
     active: Option<Request>,
@@ -37,24 +117,38 @@ impl Watcher {
             "请在系统设置的「隐私与安全性」中允许 Modleaf 使用辅助功能"
         );
         ensure!(
-            s.wechat.iter().any(|b| b.chat == s.chat),
-            "当前聊天还没有关联的文件"
+            s.match_cards || s.wechat.iter().any(|b| b.chat == s.chat),
+            "请开启自动匹配或指定已关联的聊天"
         );
+        let observer = if s.match_cards {
+            Observer::for_chats(&s.trusted_chats)?
+        } else {
+            Observer::for_chat(&s.chat)?
+        };
         Ok(Self {
-            observer: Observer::for_chat(&s.chat)?,
+            observer,
             active: None,
             last: None,
         })
     }
     #[cfg(feature = "desktop")]
     pub(crate) fn target(&self) -> Option<&str> {
-        self.active.as_ref().map(|r| r.binding.target.as_str())
+        self.active.as_ref()?.target.as_deref()
     }
     pub fn progress(&self) -> Option<Progress> {
         self.active
             .as_ref()
             .and_then(|q| q.progress.lock().ok().map(|p| p.clone()))
     }
+    #[cfg(feature = "desktop")]
+    pub fn suspend_if_idle(&mut self) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        self.observer.suspend();
+        true
+    }
+    #[cfg(feature = "desktop")]
     pub fn cancel(&self) {
         if let Some(req) = &self.active {
             req.task.cancel()
@@ -68,98 +162,82 @@ impl Watcher {
     ) -> Result<Option<String>> {
         if self
             .last
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(155))
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
         {
             return Ok(None);
         }
         self.last = Some(Instant::now());
-        ensure!(
-            leaf_wx_observer::trusted(),
-            "辅助功能权限已关闭，已暂停点开取回"
-        );
-        if let Some(req) = self.active.as_ref() {
-            match req.result.try_recv() {
-                Ok(output) => {
-                    let req = self.active.take().unwrap();
-                    req.task.check()?;
-                    let (path, stamp) = output?;
-                    state.ready_to_open(&req.binding, &path, &stamp)?;
-                    ensure!(
-                        self.observer.still_focused(&req.hit),
-                        "附件已取回，接收窗口不再位于前台，未打开或关闭任何窗口"
-                    );
-                    self.observer
-                        .dismiss_verified(&req.hit)
-                        .context("文件已取回，微信窗口验证失败，请手动打开")?;
-                    state.ready_to_open(&req.binding, &path, &stamp)?;
-                    modleaf_platform::open_file(&path).context("文件已取回，请从微信原位置打开")?;
-                    return Ok(Some(format!(
-                        "已校验并请求打开，耗时 {:.1} 秒",
-                        req.started.elapsed().as_secs_f32()
-                    )));
+        if !leaf_wx_observer::trusted() {
+            self.active = None;
+            anyhow::bail!("辅助功能权限已关闭，已暂停点开取回")
+        }
+        let Some(mut req) = self.active.take() else {
+            let Some(hit) = self.observer.poll()? else {
+                return Ok(None);
+            };
+            if !s.watches_chat(&hit.chat) || !self.observer.still_focused(&hit) {
+                return Ok(None);
+            }
+            self.active = Some(Request::lookup(state, s, hit)?);
+            return Ok(None);
+        };
+
+        req.task.check()?;
+        let stage = req.stage.take().context("取回状态已过期")?;
+        if !s.watches_chat(&req.hit.chat) || !self.observer.still_focused(&req.hit) {
+            return Ok(Some(
+                if matches!(stage, Stage::Fetch { .. }) {
+                    "接收窗口或卡片已变化，已停止处理，不会自动打开文件"
+                } else {
+                    "已离开原接收窗口，未请求下载"
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !self.observer.still_focused(&req.hit) {
-                        req.task.cancel();
+                .into(),
+            ));
+        }
+        let next = match stage {
+            Stage::Lookup(rx) => match rx.try_recv() {
+                Ok(value) => {
+                    let choice = value?;
+                    req.target = Some(choice.target().to_owned());
+                    let transient = session(choice.target());
+                    req.fetch(state, choice, transient)?
+                }
+                Err(mpsc::TryRecvError::Empty) => Stage::Lookup(rx),
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("本机匹配任务意外退出"),
+            },
+            Stage::Fetch { gate, result } => {
+                if let Ok(reply) = gate.try_recv() {
+                    let approved = !req.task.cancelled() && self.observer.still_focused(&req.hit);
+                    let _ = reply.send(approved);
+                }
+                match result.try_recv() {
+                    Ok(value) => {
+                        let restored = value?;
+                        req.task.check()?;
+                        restored.checked_path(state)?;
+                        ensure!(
+                            self.observer.still_focused(&req.hit),
+                            "附件已取回，原接收窗口已变化，未自动打开"
+                        );
+                        self.observer
+                            .dismiss_verified(&req.hit)
+                            .context("文件已取回，微信窗口验证失败，请手动打开")?;
+                        let path = restored.checked_path(state)?;
+                        modleaf_platform::open_file(path)
+                            .context("文件已取回，请从微信原位置打开")?;
+                        return Ok(Some(format!(
+                            "已校验并请求打开，耗时 {:.1} 秒",
+                            req.started.elapsed().as_secs_f32()
+                        )));
                     }
-                    return Ok(None);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.active = None;
-                    anyhow::bail!("取回任务意外退出")
+                    Err(mpsc::TryRecvError::Empty) => Stage::Fetch { gate, result },
+                    Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("取回任务意外退出"),
                 }
             }
-        }
-        self.observer.bind_chat(&s.chat)?;
-        let Some(hit) = self.observer.poll()? else {
-            return Ok(None);
         };
-        let Some(binding) = s.binding(&hit.chat, &hit.name, &hit.size).cloned() else {
-            return Ok(Some("该卡片没有唯一关联，没有发出下载请求".into()));
-        };
-        if !self.observer.still_focused(&hit) {
-            return Ok(None);
-        }
-        let (tx, rx) = mpsc::sync_channel(1);
-        let progress = Arc::new(Mutex::new(Progress::default()));
-        let shared = progress.clone();
-        let task = Task::new(move |p| {
-            if let Ok(mut last) = shared.lock() {
-                *last = p
-            }
-        });
-        let bound = binding.clone();
-        let data = state.clone();
-        let worker = task.clone();
-        let transient = session(&bound.target);
-        std::thread::Builder::new()
-            .name("wechat-recall".into())
-            .spawn(move || {
-                let result = (|| {
-                    let cfg = data.settings()?;
-                    let p = cfg.selected(Some(&bound.target))?;
-                    let secret = match transient {
-                        Some(password) => password,
-                        None => crate::stored_secret(&cfg, p)?,
-                    };
-                    data.recall(&bound, &secret, &worker)
-                })();
-                let _ = tx.send(result);
-            })?;
-        self.active = Some(Request {
-            hit,
-            binding,
-            task,
-            progress,
-            result: rx,
-            started: Instant::now(),
-        });
-        Ok(Some("刚刚点开的卡片与本机关联一致，正在核对归档".into()))
-    }
-}
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.cancel()
+        req.stage = Some(next);
+        self.active = Some(req);
+        Ok(None)
     }
 }
 pub fn watch(state: &State, s: &Settings, seconds: Option<u64>, key: Option<&str>) -> Result<()> {
@@ -169,7 +247,7 @@ pub fn watch(state: &State, s: &Settings, seconds: Option<u64>, key: Option<&str
         .ok()
         .map(zeroize::Zeroizing::new);
     let start = Instant::now();
-    eprintln!("正在等候已关联的微信文件卡片");
+    eprintln!("正在等候指定聊天中唯一匹配的微信文件卡片");
     let mut noted = false;
     loop {
         if seconds.is_some_and(|n| start.elapsed() >= Duration::from_secs(n)) && w.active.is_none()

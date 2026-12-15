@@ -21,7 +21,7 @@ const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleName</key><string>Modleaf</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>__VERSION__</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSLocalNetworkUsageDescription</key><string>用来连接你指定的局域网存储，测试连接、备份和取回文件。Modleaf 不会扫描其他设备。</string>
   <key>NSAccessibilityUsageDescription</key><string>如果您启用了需要辅助功能权限的插件，Modleaf 会使用此权限访问所选应用的界面，以执行您请求的操作。</string>

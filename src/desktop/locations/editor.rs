@@ -483,7 +483,7 @@ impl Desktop {
             ),
             Confirm::Unbind(_) => (
                 "取消这张微信卡片的关联？",
-                "此卡片将停止自动取回。仍可在归档文件中手动取回，文件内容不会改变。",
+                "移除单独授权。文件内容不会改变。若另外启用按聊天自动匹配，指定聊天中符合条件的文件仍可取回。",
                 "取消关联",
             ),
         };
@@ -537,7 +537,7 @@ impl Desktop {
                     }
                     Confirm::Unbind(binding) => {
                         s.wechat.retain(|b| b != binding);
-                        if !s.wechat.iter().any(|b| b.chat == s.chat) {
+                        if !s.match_cards && !s.wechat.iter().any(|b| b.chat == s.chat) {
                             s.recall_enabled = false;
                             s.chat = s.wechat.first().map(|b| b.chat.clone()).unwrap_or_default();
                         }

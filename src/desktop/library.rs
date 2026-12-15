@@ -25,6 +25,7 @@ struct Filter {
     src: Option<Source>,
     media: Option<Media>,
     only_missing: bool,
+    card: Option<CardStatus>,
     all: bool,
     sort: Sort,
     dates: bool,
@@ -158,7 +159,15 @@ impl Library {
         self.filter_source(Source::Wechat);
         self.filter.media = Some(Media::Document);
     }
-    fn filter(&mut self, policy: &Policy) {
+    pub fn filter_cards(&mut self, status: Option<CardStatus>) {
+        self.wechat_cards();
+        self.filter.all = true;
+        self.filter.card = status;
+    }
+    pub fn update_card_filter(&mut self) {
+        self.previous = None;
+    }
+    fn filter(&mut self, policy: &Policy, cards: Option<&WeChatIndex>) {
         if self.previous.as_ref() == Some(&self.filter) && self.scope == policy.sources {
             return;
         }
@@ -200,6 +209,9 @@ impl Library {
                     || f.src.is_some_and(|s| s != r.source)
                     || f.media.is_some_and(|m| r.media() != m)
                     || f.only_missing && !self.index.missing[i]
+                    || f.card.is_some_and(|filter| {
+                        cards.and_then(|index| index.status(r)) != Some(filter)
+                    })
                 {
                     return None;
                 }
@@ -564,7 +576,21 @@ impl Desktop {
             return;
         }
         let policy = self.settings.active_policy(&p);
-        l.filter(&policy);
+        if l.filter.src != Some(Source::Wechat) || l.filter.media != Some(Media::Document) {
+            l.filter.card = None;
+        } else if let Some(filter) = l.filter.card {
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, filter.label(), true);
+                if ui.button("查看全部微信文档").clicked() {
+                    l.filter.card = None;
+                }
+                if ui.button("返回微信取回").clicked() {
+                    self.page = Page::WeChat;
+                    self.top_next = true;
+                }
+            });
+        }
+        l.filter(&policy, self.cards.as_ref());
         if let Some(error) = &l.error {
             note(ui, true, error);
             return;
@@ -815,9 +841,12 @@ impl Desktop {
                         if r.source==Source::Wechat&&r.media()==Media::Document{
                             let linked=self.settings.wechat.iter().any(|b|b.id==r.id&&b.target==r.target);
                             let allowed=can_open(r.name())&&r.paths.len()==1&&r.migration.is_none();
-                            if ui.add_enabled(!busy&&allowed,egui::Button::new(if linked{"编辑微信关联…"}else{"关联微信原卡片…"})).on_disabled_hover_text("仅支持单一路径、可安全打开的微信原始文档，其他文件可手动取回").clicked(){bind=Some(r.clone());}
+                            if ui.add_enabled(!busy&&allowed,egui::Button::new(if linked{"编辑微信关联…"}else{"单独授权原卡片…"})).on_disabled_hover_text("仅支持单一路径、可安全打开的微信原始文档，其他文件可手动取回").clicked(){bind=Some(r.clone());}
                         }
                     });
+                    if let Some(status)=self.cards.as_ref().and_then(|index| index.status(r)){
+                        ui.label(caption(format!("微信匹配  ·  {}", status.label())));
+                    }
                     if r.source.session(){ui.label(caption("恢复前请先结束正在写入的会话。应用索引保持原状。"));}
                     if r.name().ends_with(".dat"){ui.label(caption("微信专用图片请放回原位后在微信里查看。"));}
                     if presence==Presence::Changed{ui.label(caption("文件信息有变化，放回前将校验内容，保留不同的本机原件。"));}

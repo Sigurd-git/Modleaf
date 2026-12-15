@@ -111,6 +111,9 @@ struct Desktop {
     dialog: Option<Dialog>,
     watcher: Option<Watcher>,
     watch_notice: String,
+    cards: Option<WeChatIndex>,
+    cards_dirty: bool,
+    card_scope: String,
     transient: BTreeMap<String, Zeroizing<String>>,
     attempt_cache: Option<(String, Option<i64>)>,
     housekeeping: Option<Instant>,
@@ -181,6 +184,9 @@ impl Desktop {
             dialog: None,
             watcher: None,
             watch_notice: String::new(),
+            cards: None,
+            cards_dirty: false,
+            card_scope: String::new(),
             transient: BTreeMap::new(),
             attempt_cache: None,
             housekeeping: None,
@@ -276,6 +282,8 @@ impl Desktop {
     }
     fn reload(&mut self) -> bool {
         self.attempt_cache = None;
+        self.cards_dirty = true;
+        self.cards = None;
         let settings_ok = match self.state.settings() {
             Ok(cfg) => {
                 self.apply(cfg);
@@ -347,6 +355,15 @@ impl Desktop {
         }
         self.transient
             .retain(|key, _| cfg.profiles.iter().any(|p| p.target == *key));
+        if self.settings.profiles != cfg.profiles
+            || self.settings.roots != cfg.roots
+            || self.settings.disabled.contains(&Source::Wechat)
+                != cfg.disabled.contains(&Source::Wechat)
+        {
+            self.cards_dirty = true;
+            self.cards = None;
+        }
+        self.card_scope.clear();
         self.settings = cfg;
         self.dirty = true;
         self.restart_watch();

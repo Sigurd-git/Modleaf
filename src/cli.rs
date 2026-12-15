@@ -145,10 +145,17 @@ pub enum Command {
         #[arg(long)]
         size: Option<String>,
     },
-    /// 启用指定聊天的微信点开取回，或者设置 --off 暂停
+    /// 离线统计微信原卡片匹配情况。--refresh 会对照本机旧库补登记
+    WechatIndex {
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// 启用微信点开取回。--match-cards 仅为明确指定的聊天启用唯一匹配取回
     Recall {
         #[arg(long, conflicts_with = "off")]
-        chat: Option<String>,
+        chat: Vec<String>,
+        #[arg(long, conflicts_with = "off")]
+        match_cards: bool,
         #[arg(long)]
         off: bool,
     },
@@ -362,17 +369,32 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
             return add(state,&mut s,Profile::server(label,n,rules.apply(Policy::default())?)?)
         }
         Command::Source{application,path:base}=>{
+            if application==Source::Wechat {s.recall_enabled=false;}
             if let Some(folder)=base{let folder=files::absolute(&path(folder)?)?;files::directory(&folder,false)?;s.roots.insert(application,folder);state.source(&s,application)?;}
             else{s.roots.remove(&application);}
             return state.save_checked(Some(&original),&s)
         }
-        Command::Doctor=>return print(serde_json::json!({"accessibility":leaf_wx_observer::trusted(),"bindings":s.wechat.len(),"enabled":s.recall_enabled,"profiles":s.profiles.len()})),
+        Command::Doctor=>return print(serde_json::json!({
+            "accessibility":leaf_wx_observer::trusted(),
+            "bindings":s.wechat.len(),
+            "enabled":s.recall_enabled,
+            "profiles":s.profiles.len(),
+            "match_cards":s.match_cards,
+            "trusted_chats":s.trusted_chats.len(),
+        })),
         Command::Watch{seconds}=>return crate::watcher::watch(state,&s,seconds,key),
-        Command::Recall{chat,off}=>{
-            if off{s.recall_enabled=false;}else{
-                let chat=chat.context("请用 --chat 指定聊天名称或用 --off 停用")?;
-                ensure!(s.wechat.iter().any(|b|b.chat==chat)&&!s.disabled.contains(&Source::Wechat),"请先启用微信插件并用 bind 关联这条聊天中的文件");
-                s.chat=chat;s.recall_enabled=true;
+        Command::WechatIndex{refresh}=>return print(state.wechat_index(refresh, &task)?),
+        Command::Recall{chat,match_cards,off}=>{
+            if off {s.recall_enabled=false;} else {
+                ensure!(!s.disabled.contains(&Source::Wechat) && !s.roots.contains_key(&Source::Wechat), "请启用微信插件并使用默认目录");
+                ensure!(!chat.is_empty() && chat.iter().all(|c|valid_chat(c)), "请用 --chat 明确指定聊天名称，不能留空");
+                if match_cards {
+                    s.trusted_chats=chat.into_iter().collect();
+                } else {
+                    ensure!(chat.len()==1 && s.wechat.iter().any(|b|b.chat==chat[0]), "请选择一个已关联的聊天，或用 --match-cards 开启指定聊天自动匹配");
+                    s.chat=chat[0].clone();
+                }
+                s.match_cards=match_cards;s.recall_enabled=true;
             }
             return state.save_checked(Some(&original),&s)
         }
@@ -559,6 +581,11 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
                 &name.unwrap_or_else(|| card_name(r.name())),
                 &size.unwrap_or_else(|| display_size(r.bytes)),
             )?)?;
+            if s.match_cards {
+                s.match_cards = false;
+                s.recall_enabled = false;
+                s.chat = chat;
+            }
             state.save_checked(Some(&original), &s)
         }
         _ => bail!("未知的操作"),

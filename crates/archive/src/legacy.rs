@@ -501,7 +501,7 @@ impl State {
         let _lock = fs::lock(&self.data.join(".operation-lock"))?;
         ensure!(initial == self.settings()?, "设置刚刚变更，请重试");
         let mut batch = ImportBatch::new(self);
-        let result = self.write_import(found, &mut batch, &mut report);
+        let result = self.write_import(&settings, found, &mut batch, &mut report);
         let synced = batch.flush();
         result?;
         synced?;
@@ -513,6 +513,7 @@ impl State {
 
     fn write_import(
         &self,
+        settings: &Settings,
         found: Collected,
         batch: &mut ImportBatch,
         report: &mut MigrationReport,
@@ -547,12 +548,21 @@ impl State {
                         }
                     };
                     batch.write(&file, &bytes)?;
+                    self.backfill_card(settings, &row, batch)?;
                     report.inserted += 1;
                 }
                 Ok(Some(prior))
                     if Record::decode(&prior, &row.filename(), Some(&row.target))
                         .is_ok_and(|p| p.same_version(&row)) =>
                 {
+                    if row.source == Source::Wechat {
+                        // same_version permits a different archive time. Pin
+                        // only the exact record that is actually installed.
+                        let local = Record::decode(&prior, &row.filename(), Some(&row.target))?;
+                        if local == row {
+                            self.backfill_card(settings, &local, batch)?;
+                        }
+                    }
                     report.existing += 1;
                 }
                 _ => {

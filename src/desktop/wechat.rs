@@ -46,9 +46,6 @@ impl Desktop {
         let Some(w) = self.watcher.as_mut() else {
             return;
         };
-        if (self.closing || self.dialog.is_some()) && w.progress().is_none() {
-            return;
-        }
         #[cfg(not(target_os = "macos"))]
         ctx.request_repaint_after(Duration::from_millis(180));
         if !leaf_wx_observer::trusted() {
@@ -57,7 +54,9 @@ impl Desktop {
             ctx.request_repaint();
             return;
         }
-        if (self.job.is_some() || self.reader.is_some()) && w.progress().is_none() {
+        if (self.closing || self.dialog.is_some() || self.job.is_some() || self.reader.is_some())
+            && w.suspend_if_idle()
+        {
             return;
         }
         let active = w.target().map(str::to_owned);
@@ -77,6 +76,7 @@ impl Desktop {
                     .is_some_and(|w| w.progress().is_none())
                 {
                     self.dirty = true;
+                    self.cards_dirty = true;
                 }
             }
             Ok(None) => {}
@@ -92,208 +92,299 @@ impl Desktop {
         }
         self.event_origin = previous;
     }
+    fn show_cards(&mut self, filter: Option<CardStatus>) {
+        self.library.filter_cards(filter);
+        self.navigate(Page::Library);
+    }
+    fn card_totals(&mut self, ui: &mut Ui) {
+        let mut show = None;
+        let idle = !self.busy();
+        full(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(title("文档匹配"));
+                if let Some(index) = &self.cards {
+                    ui.label(caption(format!("全部位置  ·  {} 份文档", index.documents)));
+                }
+                right(ui, |ui| {
+                    if ui
+                        .add_enabled(
+                            idle && !self.settings.profiles.is_empty(),
+                            egui::Button::new("重新匹配"),
+                        )
+                        .on_hover_text("仅核对本机清单，不访问网盘")
+                        .clicked()
+                    {
+                        self.cards_dirty = true;
+                        ui.ctx().request_repaint();
+                    }
+                    if ui
+                        .add_enabled(self.selected().is_some(), egui::Button::new("查看微信文档"))
+                        .clicked()
+                    {
+                        show = Some(None);
+                    }
+                });
+            });
+            let Some(index) = &self.cards else {
+                ui.label(caption(if self.settings.profiles.is_empty() {
+                    "添加存储位置或导入旧清单后，会在本机自动匹配。"
+                } else if !idle || self.cards_dirty {
+                    "正在核对本机清单，不会下载文件。"
+                } else {
+                    "未能完成匹配。请查看活动记录，处理后点「重新匹配」。"
+                }));
+                return;
+            };
+            if index.documents == 0 {
+                ui.label(caption("还没有微信文档。备份或导入后会自动匹配。"));
+                return;
+            }
+            let other = index.documents - index.candidates + index.inaccessible;
+            ui.columns(3, |cols| {
+                for (column, (n, title, color, fill)) in cols.iter_mut().zip([
+                    (index.missing, "可匹配 · 本机缺失", LEAF, MINT),
+                    (index.present, "可匹配 · 本机已有", BLUE, SKY),
+                    (other, "需手动核对", SOFT, RAIL),
+                ]) {
+                    Frame::new()
+                        .fill(fill)
+                        .inner_margin(Margin::symmetric(13, 10))
+                        .corner_radius(9)
+                        .show(column, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.;
+                            ui.label(RichText::new(n.to_string()).size(23.).strong().color(color));
+                            ui.label(RichText::new(title).size(13.).color(color));
+                        });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (label, n, status) in [
+                    ("本机缺失", index.missing, CardStatus::Missing),
+                    ("本机已有", index.present, CardStatus::Present),
+                    ("同名冲突", index.ambiguous, CardStatus::Ambiguous),
+                    ("多个路径", index.multi_path, CardStatus::Multiple),
+                    ("其他格式", index.unsupported, CardStatus::Unsupported),
+                    ("缺少依据", index.unverified, CardStatus::Unverified),
+                    ("无法核实", index.inaccessible, CardStatus::Inaccessible),
+                ] {
+                    if n != 0
+                        && ui
+                            .button(format!("{label}  {n}"))
+                            .on_hover_text("在当前存储位置筛选这些文件")
+                            .clicked()
+                    {
+                        show = Some(Some(status));
+                    }
+                }
+            });
+            ui.label(caption(format!("已核对 {} 份本机清单。点击时会再核对账号、窗口和同名文件。图片和视频可在「归档文件」中查看。", index.verified)));
+        });
+        if let Some(filter) = show {
+            self.show_cards(filter);
+        }
+    }
     pub(super) fn recall_page(&mut self, ui: &mut Ui) {
         heading(
             ui,
             "微信取回",
-            "在微信点开缺失的文件卡片，Modleaf 会核对关联、还原原件并请求打开。",
+            "新备份和旧归档会自动匹配。选好聊天并开启后，点微信里的文件卡片即可取回并打开。",
         );
         let trusted = leaf_wx_observer::trusted();
         let standard = !self.settings.roots.contains_key(&Source::Wechat);
         let enabled = !self.settings.disabled.contains(&Source::Wechat);
-        let plugin = enabled && standard;
         let mut s = self.settings.clone();
-        let count = s.wechat.iter().filter(|b| b.chat == s.chat).count();
-        let ready = s
-            .wechat
-            .iter()
-            .filter(|b| {
-                b.chat == s.chat
-                    && s.selected(Some(&b.target))
-                        .is_ok_and(|p| !matches!(p.backend, Backend::Detached))
-            })
-            .count();
-        let waiting = self.watcher.is_some();
+        let automatic = s.match_cards || (s.wechat.is_empty() && !s.recall_enabled);
+        let manual = s.wechat.iter().filter(|b| b.chat == s.chat).count();
         let idle = !self.busy();
-        let reason = if !enabled {
+        let mut next_scope = None;
+        let issue = if !enabled {
             Some("请先启用微信插件")
         } else if !standard {
-            Some("请先恢复微信默认目录")
+            Some("请恢复微信默认目录")
+        } else if !s
+            .profiles
+            .iter()
+            .any(|p| !matches!(p.backend, Backend::Detached))
+        {
+            Some("请连接存储位置")
         } else if !trusted {
-            Some("请先允许辅助功能")
-        } else if count == 0 {
-            Some("请先关联原卡片")
-        } else if ready == 0 {
-            Some("请先设置存储连接")
+            Some("请允许辅助功能")
+        } else if !automatic && manual == 0 {
+            Some("请先选择已授权的聊天")
+        } else if automatic && s.trusted_chats.is_empty() {
+            Some("请先添加指定聊天")
         } else {
             None
         };
         full(ui, |ui| {
             ui.horizontal(|ui| {
-                mark(ui, Source::Wechat, 42.);
+                mark(ui, Source::Wechat, 38.);
                 ui.label(title("点开取回"));
-                let active = waiting && idle && reason.is_none();
-                let status = if !s.recall_enabled {
-                    "已关闭"
-                } else if self.watcher.as_ref().and_then(Watcher::progress).is_some() {
-                    "正在取回"
-                } else if active {
-                    "正在等候点击"
-                } else {
-                    "已暂停"
-                };
-                pill(ui, status, active);
+                let active = self.watcher.is_some();
+                pill(
+                    ui,
+                    if !s.recall_enabled {
+                        "已关闭"
+                    } else if self.watcher.as_ref().and_then(Watcher::progress).is_some() {
+                        "核对中"
+                    } else if active {
+                        "等候点击"
+                    } else {
+                        "已暂停"
+                    },
+                    active,
+                );
                 right(ui, |ui| {
                     let mut on = s.recall_enabled;
                     if switch(
                         ui,
-                        idle && (on || reason.is_none()),
+                        idle && (on || issue.is_none()),
                         &mut on,
-                        "允许自动取回并打开",
+                        "开启微信点开取回",
                     )
                     .changed()
                     {
                         let mut cfg = s.clone();
                         cfg.recall_enabled = on;
+                        if on {
+                            cfg.match_cards = automatic;
+                        }
                         if self.save(cfg) {
                             self.report(
                                 false,
-                                if on {
-                                    "已开启，只识别当前聊天中明确关联的文件"
+                                if !on {
+                                    "微信取回已关闭，本机匹配仍会保留"
+                                } else if automatic {
+                                    "已开启，仅在指定聊天里取回唯一匹配的文件"
                                 } else {
-                                    "自动取回已关闭，已保留卡片关联"
+                                    "仅对已单独授权的卡片自动取回"
                                 },
                             );
-                            s = self.settings.clone();
                         }
                     }
-                    ui.label(caption(reason.unwrap_or("自动取回并打开")));
-                });
-            });
-            ui.label(caption("适配 Mac 微信 4.2.0（270416）简体中文主聊天页。只在微信位于前台时识别，切换窗口会中止取回。"));
-            if !self.watch_notice.is_empty() {
-                ui.add(Label::new(caption(&self.watch_notice)).wrap());
-            }
-            if s.recall_enabled
-                && !waiting
-                && reason.is_none()
-                && ui
-                    .add_enabled(idle, egui::Button::new("重新启动识别"))
-                    .clicked()
-            {
-                self.restart_watch();
-            }
-        });
-        full(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(title("使用条件"));
-                right(ui, |ui| {
-                    if ui
-                        .add_enabled(idle, egui::Button::new("重新检查"))
-                        .clicked()
-                    {
-                        self.restart_watch();
-                        self.report(
-                            false,
-                            if leaf_wx_observer::trusted() {
-                                "辅助功能已授权，请核对微信目录和关联"
-                            } else {
-                                "请允许辅助功能后重新检查"
-                            },
-                        );
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                pill(ui, "1", plugin);
-                ui.label("微信插件");
-                status(
-                    ui,
-                    if !enabled {
-                        "已停用"
-                    } else if !standard {
-                        "自定义目录只支持手动取回"
+                    ui.label(caption(if s.recall_enabled {
+                        "关闭取回"
                     } else {
-                        "已启用 · 默认目录"
-                    },
-                    if plugin { LEAF } else { WARN },
-                );
-                right(ui, |ui| {
-                    if ui.button("管理微信插件").clicked() {
-                        self.manage_source(Source::Wechat);
-                    }
+                        issue.unwrap_or("开启取回")
+                    }));
                 });
             });
             ui.separator();
-            ui.horizontal(|ui| {
-                pill(ui, "2", trusted);
-                ui.label("辅助功能");
-                status(
-                    ui,
-                    if trusted { "已授权" } else { "需要授权" },
-                    if trusted { LEAF } else { WARN },
-                );
-                right(ui, |ui| {
-                    #[cfg(target_os = "macos")]
-                    if ui.button("打开系统设置…").clicked() {
-                        self.privacy_settings("Privacy_Accessibility");
-                    }
-                    #[cfg(target_os = "macos")]
-                    if !trusted && ui.button("请求授权…").clicked() {
-                        leaf_wx_observer::request_permission();
-                    }
-                });
-            });
-            if !trusted {
-                ui.label(caption(
-                    "在「隐私与安全性 › 辅助功能」里允许这份 Modleaf，然后重新检查。无需录屏权限。",
-                ));
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                pill(ui, "3", ready > 0);
-                ui.label("原卡片");
-                status(
-                    ui,
-                    if count == 0 {
-                        "尚未关联"
-                    } else if ready < count {
-                        "有位置需要设置"
-                    } else {
-                        "已关联"
-                    },
-                    if count == 0 {
-                        SOFT
-                    } else if ready < count {
-                        WARN
-                    } else {
-                        LEAF
-                    },
-                );
-                right(ui, |ui| {
-                    if ui.add(primary("选择微信文件")).clicked() {
-                        self.library.wechat_cards();
-                        self.navigate(Page::Library);
+            if !s.wechat.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("取回范围");
+                    ui.add_enabled_ui(idle && !s.recall_enabled, |ui| {
+                        if segment(ui, automatic, "按聊天自动匹配").clicked() && !automatic {
+                            s.match_cards = true;
+                            self.save(s.clone());
+                        }
+                        if segment(ui, !automatic, "仅单独授权的卡片").clicked() && automatic
+                        {
+                            s.match_cards = false;
+                            if manual == 0 {
+                                s.chat = s.wechat[0].chat.clone();
+                            }
+                            self.save(s.clone());
+                        }
+                    });
+                    if s.recall_enabled {
+                        ui.label(caption("关闭取回后可切换范围"));
                     }
                 });
-            });
-            if count == 0 {
-                ui.label(caption("选中已归档的微信文档，点「关联微信原卡片」，对照微信确认聊天标题、文件名和显示大小。"));
             }
-        });
-        if !s.wechat.is_empty() {
-            full(ui, |ui| {
-                let chats = s
-                    .wechat
-                    .iter()
-                    .map(|b| b.chat.clone())
-                    .collect::<BTreeSet<_>>();
-                ui.horizontal(|ui| {
-                    ui.label(title("当前聊天"));
+            if automatic {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(title("指定聊天"));
+                    ui.label(caption(format!(
+                        "{} 个  ·  只匹配完整标题",
+                        s.trusted_chats.len()
+                    )));
+                    if s.recall_enabled {
+                        ui.label(caption("关闭取回后可编辑"));
+                    }
+                });
+                if !s.trusted_chats.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in &s.trusted_chats {
+                            ui.push_id(name, |ui| {
+                                ui.horizontal(|ui| {
+                                    let shown = if name.chars().count() > 22 {
+                                        format!("{}…", name.chars().take(21).collect::<String>())
+                                    } else {
+                                        name.clone()
+                                    };
+                                    ui.add(Label::new(RichText::new(shown).color(LEAF)).truncate())
+                                        .on_hover_text(name);
+                                    if !s.recall_enabled
+                                        && ui
+                                            .add_enabled(idle, egui::Button::new("移除").small())
+                                            .on_hover_text(format!("从名单移除「{name}」"))
+                                            .clicked()
+                                    {
+                                        let mut cfg = s.clone();
+                                        cfg.trusted_chats.remove(name);
+                                        next_scope = Some(cfg);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+                if !s.recall_enabled {
                     ui.add_enabled_ui(idle, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let field = ui.add(
+                                TextEdit::singleline(&mut self.card_scope)
+                                    .hint_text("输入微信顶部的完整聊天标题")
+                                    .desired_width(253.)
+                                    .margin(Margin::symmetric(9, 7)),
+                            );
+                            let title = self.card_scope.trim();
+                            let valid = valid_chat(title) && !s.trusted_chats.contains(title);
+                            let submitted =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let mut add = None;
+                            if (ui.add_enabled(valid, primary("添加聊天")).clicked() || submitted)
+                                && valid
+                            {
+                                add = Some(title.to_owned());
+                            }
+                            if !s.trusted_chats.contains(leaf_wx_observer::DEFAULT_CHAT)
+                                && ui.button("添加文件传输助手").clicked()
+                            {
+                                add = Some(leaf_wx_observer::DEFAULT_CHAT.to_owned());
+                            }
+                            if let Some(name) = add {
+                                let mut cfg = s.clone();
+                                cfg.match_cards = true;
+                                cfg.trusted_chats.insert(name);
+                                next_scope = Some(cfg);
+                            }
+                        });
+                    });
+                    if !self.card_scope.is_empty() {
+                        let title = self.card_scope.trim();
+                        if s.trusted_chats.contains(title) {
+                            ui.label(caption("该聊天已在名单中"));
+                        } else if !valid_chat(title) {
+                            ui.colored_label(WARN, "请填写完整标题，不能为空或过长");
+                        }
+                    }
+                }
+                ui.add(Label::new(caption("微信未提供消息编号。已知重名冲突会被拦截。请避开同名聊天，或可能有未归档同名同大小文件的聊天。")).wrap());
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("指定聊天");
+                    let chats = s
+                        .wechat
+                        .iter()
+                        .map(|b| b.chat.clone())
+                        .collect::<BTreeSet<_>>();
+                    ui.add_enabled_ui(idle && !s.recall_enabled, |ui| {
                         egui::ComboBox::from_id_salt("chat-choice")
                             .selected_text(&s.chat)
-                            .width(213.)
+                            .width(210.)
                             .wrap_mode(egui::TextWrapMode::Truncate)
                             .show_ui(ui, |ui| {
                                 for chat in chats {
@@ -301,20 +392,128 @@ impl Desktop {
                                 }
                             });
                     });
-                    ui.label(caption(format!("已关联 {count} 份")));
-                    right(ui, |ui| {
-                        if ui.button("存储位置设置").clicked() {
-                            self.navigate(Page::Locations);
-                        }
-                    });
+                    ui.label(caption(format!("已授权 {manual} 份")));
                 });
                 if s.chat != self.settings.chat {
-                    s.recall_enabled = false;
-                    if self.save(s.clone()) {
-                        self.report(false, "已切换聊天，请再次确认后开启自动取回");
-                    }
-                    return;
+                    self.save(s.clone());
                 }
+                ui.colored_label(
+                    WARN,
+                    "只对已核对的卡片免确认。同名聊天或未归档的同名同大小文件仍可能混淆。",
+                );
+            }
+            if !self.watch_notice.is_empty() {
+                ui.add(Label::new(caption(&self.watch_notice)).wrap());
+            }
+        });
+        if let Some(cfg) = next_scope
+            && self.save(cfg)
+        {
+            self.report(false, "已更新指定聊天。开启取回后才会下载文件");
+        }
+        self.card_totals(ui);
+        full(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(title("运行条件"));
+                status(
+                    ui,
+                    if !enabled {
+                        "插件已停用"
+                    } else if !standard {
+                        "自定义目录"
+                    } else {
+                        "微信默认目录"
+                    },
+                    if enabled && standard { LEAF } else { WARN },
+                );
+                status(
+                    ui,
+                    if trusted {
+                        "辅助功能已授权"
+                    } else {
+                        "辅助功能未授权"
+                    },
+                    if trusted { LEAF } else { WARN },
+                );
+                right(ui, |ui| {
+                    if ui.button("检查权限").clicked() {
+                        self.restart_watch();
+                        self.report(
+                            false,
+                            if leaf_wx_observer::trusted() {
+                                "辅助功能已授权"
+                            } else {
+                                "请在系统设置允许辅助功能后重新检查"
+                            },
+                        );
+                    }
+                    if ui.button("管理微信插件").clicked() {
+                        self.manage_source(Source::Wechat);
+                    }
+                });
+            });
+            #[cfg(target_os = "macos")]
+            if !trusted {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary("允许辅助功能…")).clicked() {
+                        leaf_wx_observer::request_permission();
+                    }
+                    if ui.button("打开系统设置…").clicked() {
+                        self.privacy_settings("Privacy_Accessibility");
+                    }
+                    ui.label(caption("只需辅助功能，无需录屏权限。"));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(p) = self.selected().cloned() {
+                    let (label, good) = if p.backend.direct() {
+                        self.credential_state(&p)
+                    } else {
+                        (p.backend.label(), !matches!(p.backend, Backend::Detached))
+                    };
+                    ui.label(caption("当前存储"));
+                    left_label(
+                        ui,
+                        (ui.available_width() - 458.).clamp(80., 200.),
+                        26.,
+                        &p.label,
+                    )
+                    .on_hover_text(&p.label);
+                    status(ui, label, if good { LEAF } else { WARN });
+                    if p.backend.direct()
+                        && ui
+                            .add_enabled(
+                                idle,
+                                egui::Button::new(if good {
+                                    "更改密码…"
+                                } else {
+                                    "设置密码…"
+                                }),
+                            )
+                            .clicked()
+                    {
+                        self.edit_password(&p);
+                    }
+                    if !matches!(p.backend, Backend::Detached)
+                        && ui
+                            .add_enabled(idle, egui::Button::new("测试连接"))
+                            .on_hover_text("只检查归档目录，不下载附件")
+                            .clicked()
+                    {
+                        self.probe_saved(&p);
+                    }
+                }
+                if ui.button("管理存储位置").clicked() {
+                    self.navigate(Page::Locations);
+                }
+            });
+            ui.label(caption(
+                "适配 Mac 微信 4.2.0（270416）简体中文主聊天页。仅核对微信内的左键点击，校验通过后关闭对应接收窗口。",
+            ));
+        });
+        if !automatic && !s.wechat.is_empty() {
+            full(ui, |ui| {
+                ui.label(title("单独授权的卡片"));
                 for (i, b) in s
                     .wechat
                     .iter()
@@ -359,18 +558,12 @@ impl Desktop {
                 }
             });
         }
-        note(
-            ui,
-            true,
-            "同名聊天或同名且显示大小相同的文件可能无法区分。遇到这种情况请手动取回，尤其是屏幕外还可能有相同卡片时。",
-        );
-        ui.label(caption("开启后先切到对应聊天，再点原卡片。接收窗口可能短暂出现，校验通过后才会关闭。Modleaf 不会点击「接收文件」。"));
     }
     pub(super) fn pair(&mut self, ui: &mut Ui, b: &mut Pairing) -> bool {
         row(
             ui,
             "关联微信原卡片",
-            "请对照微信卡片填写。关联只保存在这台 Mac。",
+            "只授权指定的一张卡片。保存后会切到单独授权模式，聊天名单保留。",
         );
         ui.add(
             Label::new(caption(format!(
@@ -407,13 +600,14 @@ impl Desktop {
                     .and_then(|v| next.bind(v))
                 {
                     Ok(()) => {
-                        if next.chat != b.chat {
+                        if next.chat != b.chat || next.match_cards {
+                            next.match_cards = false;
                             next.recall_enabled = false;
                             next.chat = b.chat.clone();
                         }
                         if self.save(next) {
                             self.navigate(Page::WeChat);
-                            self.report(false, "卡片关联已保存，请核对取回开关");
+                            self.report(false, "已保存单独授权。请核对指定聊天与取回开关");
                             return true;
                         }
                         b.error = self.events.front().map(|event| event.message.clone());

@@ -64,6 +64,9 @@ impl Observer {
         anyhow::bail!("WeChat window observation requires macOS")
     }
 
+    pub fn for_chats(_: &std::collections::BTreeSet<String>) -> anyhow::Result<Self> {
+        Self::new()
+    }
     pub fn for_chat(_: &str) -> anyhow::Result<Self> {
         Self::new()
     }
@@ -71,6 +74,8 @@ impl Observer {
     pub fn bind_chat(&mut self, _: &str) -> anyhow::Result<()> {
         anyhow::bail!("WeChat window observation requires macOS")
     }
+
+    pub fn suspend(&mut self) {}
 
     pub fn poll(&mut self) -> anyhow::Result<Option<Hit>> {
         anyhow::bail!("WeChat window observation requires macOS")

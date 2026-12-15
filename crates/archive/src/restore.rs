@@ -265,10 +265,23 @@ impl Archive<'_> {
         r: &Record,
         empty: bool,
     ) -> Result<PathBuf> {
+        self.restore_checked(s, r, empty, || Ok(()))
+    }
+
+    pub(crate) fn restore_checked(
+        &mut self,
+        s: &Settings,
+        r: &Record,
+        empty: bool,
+        before_payload: impl FnOnce() -> Result<()>,
+    ) -> Result<PathBuf> {
         let state = self.state;
         let task = self.task;
         restore_from(state, s, r, task, empty, |out| {
             self.remote_manifest(r)?;
+            task.check()?;
+            before_payload()?;
+            task.check()?;
             self.receive(r, out)
         })
     }

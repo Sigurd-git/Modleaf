@@ -27,6 +27,7 @@ pub(super) enum Outcome {
     Dispatch(PathBuf, bool),
     Updated(String, Vec<String>),
     Index(library::Index),
+    Cards(WeChatIndex),
     Scanned(Box<Policy>, Scan),
     Plugins(String),
     Text(String, String, String),
@@ -150,6 +151,7 @@ impl Desktop {
         let origin = job.origin.clone();
         *slot = None;
         if !reader && self.updates.take().is_some() {
+            self.cards_dirty = true;
             self.dirty = true;
             self.attempt_cache = None;
         }
@@ -234,7 +236,12 @@ impl Desktop {
                     binary: d.binary,
                 })
             }
+            Ok(Outcome::Cards(index)) => {
+                self.library.update_card_filter();
+                self.cards = Some(index);
+            }
             Ok(Outcome::Updated(line, problems)) => {
+                self.cards_dirty = true;
                 self.dirty = true;
                 self.issues(line, &problems);
             }
@@ -448,6 +455,15 @@ impl Desktop {
             ctx.request_repaint_after(Duration::from_millis(90));
         }
         if self.closing || self.busy() || self.dialog.is_some() {
+            return;
+        }
+        if self.cards_dirty && !self.settings.profiles.is_empty() {
+            self.cards_dirty = false;
+            self.cards = None;
+            self.start("离线匹配微信文件", true, |state, _, task| {
+                state.wechat_index(true, &task).map(Outcome::Cards)
+            });
+            ctx.request_repaint();
             return;
         }
         if self.dirty

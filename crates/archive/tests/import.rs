@@ -199,6 +199,59 @@ fn import_tolerates_bad_entries_and_preserves_valid_legacy_metadata() -> Result<
 }
 
 #[test]
+fn only_exact_canonical_legacy_records_gain_an_offline_card_proof() -> Result<()> {
+    let lab = Lab::new()?;
+    let (old, net) = lab.origin(A, "legacy")?;
+    let target = net.identity("Harborleaf-Archive")?;
+    let r = row(&target, "report", b"test document");
+    let bytes = old_row(&old, &r)?;
+    let task = Task::default();
+    let index = |refresh| lab.state.wechat_index(refresh, &task);
+    let detached = Lab::new()?;
+    let external = detached.tmp.path().join(A);
+    old_row(&external, &r)?;
+    assert_eq!(detached.state.import(&external, None)?.inserted, 1);
+    assert_eq!(detached.state.wechat_index(true, &task)?.unverified, 1);
+
+    assert_eq!(lab.state.import(&lab.root, None)?.inserted, 1);
+    assert_eq!(index(false)?.verified, 1);
+    let cfg = lab.state.settings()?;
+    assert!(!cfg.recall_enabled && cfg.wechat.is_empty() && cfg.trusted_chats.is_empty());
+    let proof = lab
+        .state
+        .root(&target)?
+        .join("wechat-cards-v1")
+        .join(format!("{}.sha256", r.id));
+    let original = fs::read(&proof)?;
+    assert_eq!(original.len(), 64);
+    fs::remove_file(&proof)?;
+    // Simulate v0.2 with an absent, changed, then valid original manifest.
+    assert_eq!(index(false)?.unverified, 1);
+    let legacy = old.join(r.manifest());
+    fs::remove_file(&legacy)?;
+    assert_eq!(index(true)?.added, 0);
+    let mut changed = r.clone();
+    changed.archived += 10.;
+    old_row(&old, &changed)?;
+    assert_eq!(lab.state.import(&lab.root, None)?.existing, 1);
+    assert_eq!(index(true)?.verified, 0);
+    assert!(!proof.exists());
+    fs::write(&legacy, &bytes)?;
+    assert_eq!(index(true)?.added, 1);
+    assert_eq!(index(true)?.added, 0);
+    assert_eq!(fs::read(&proof)?, original);
+    fs::write(&proof, "invalid")?;
+    assert_eq!(index(true)?.unverified, 1);
+    assert_eq!(fs::read(&proof)?, b"invalid");
+    fs::remove_file(&proof)?;
+    symlink(&legacy, &proof)?;
+    assert_eq!(index(true)?.unverified, 1);
+    assert_eq!(fs::read(&legacy)?, bytes);
+    assert_eq!(cfg, lab.state.settings()?);
+    Ok(())
+}
+
+#[test]
 fn conflicting_active_wechat_policies_are_disabled_without_hiding_either_catalog() -> Result<()> {
     let lab = Lab::new()?;
     let (first, a) = lab.origin(A, "alpha")?;

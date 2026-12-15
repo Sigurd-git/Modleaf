@@ -19,6 +19,15 @@ pub(crate) struct Birth {
     pub(crate) source: u32,
     pub(crate) sample: u64,
     time: Instant,
+    chat_since: Instant,
+}
+
+impl Birth {
+    /// The click must precede the first window snapshot. A click on an
+    /// existing receive panel must not retroactively authorize it.
+    pub(crate) fn follows(self, click: Instant) -> bool {
+        click >= self.chat_since && click <= self.time && self.time.duration_since(click) <= MAX_GAP
+    }
 }
 
 #[derive(Default)]
@@ -118,6 +127,7 @@ impl History {
                         source: main.source,
                         sample: self.sample,
                         time: now,
+                        chat_since: main.first,
                     };
                     if *visible {
                         self.possible.insert(*id, birth);
@@ -306,6 +316,20 @@ pub(crate) fn unique_card(matches: impl IntoIterator<Item = Option<bool>>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_must_follow_a_fresh_click_in_the_same_conversation() {
+        let (mut h, start) = ready();
+        let born = start + Duration::from_millis(400);
+        h.observe(born, [(1, true), (2, true)], None);
+        let b = h.candidate(2).unwrap();
+        assert!(!b.follows(start - Duration::from_millis(1)));
+        assert!(b.follows(start + Duration::from_millis(350)));
+        assert!(!b.follows(born + Duration::from_millis(1)));
+        let mut old = b;
+        old.time += MAX_GAP;
+        assert!(!old.follows(start + Duration::from_millis(350)));
+    }
 
     fn ready() -> (History, Instant) {
         let mut history = History::default();
