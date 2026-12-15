@@ -16,12 +16,7 @@ const LEFT_DOWN: u32 = 1;
 const LISTEN_ONLY: u32 = 1;
 const UPTIME_RAW: u32 = 8;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: f64,
-    y: f64,
-}
+use super::native::interaction::Point;
 
 type Event = *mut c_void;
 type Callback = extern "C" fn(*mut c_void, u32, Event, *mut c_void) -> Event;
@@ -37,8 +32,9 @@ unsafe extern "C" {
         info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapIsEnabled(port: CFMachPortRef) -> bool;
-    fn CGEventGetLocation(event: Event) -> Point;
+    pub(super) fn CGEventGetLocation(event: Event) -> Point;
     fn CGEventGetTimestamp(event: Event) -> u64;
+    fn CGEventGetIntegerValueField(event: Event, field: u32) -> i64;
     fn clock_gettime_nsec_np(id: u32) -> u64;
 }
 
@@ -61,6 +57,9 @@ extern "C" fn event(_: *mut c_void, kind: u32, event: Event, info: *mut c_void) 
     let next = if matches!(slot.get(), Last::Claimed | Last::Interrupted)
         || kind != LEFT_DOWN
         || event.is_null()
+        // SAFETY: Only inspect kCGEventSourceUserData on a live down
+        // event. A lookup action must never double as a retrieval click.
+        || unsafe { CGEventGetIntegerValueField(event,42) } == super::native::interaction::MARKER
     {
         Last::Interrupted
     } else {

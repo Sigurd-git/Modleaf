@@ -40,7 +40,6 @@ impl State {
             r.source == Source::Wechat
                 && r.media() == Media::Document
                 && r.paths.len() == 1
-                && r.migration.is_none()
                 && card.fits_file(r.name(), r.bytes),
             "未找到可自动取回的微信原件"
         );
@@ -101,6 +100,15 @@ impl State {
         })
     }
 
+    fn restored_links(&self, s: &Settings, row: &Record, stamp: Stamp) -> Result<bool> {
+        let paths = self.paths(s, row)?;
+        Ok(row.stamp.links == stamp.links
+            && stamp.links == paths.len() as u64
+            && paths
+                .iter()
+                .all(|p| fs::stamp(p).is_ok_and(|live| live == stamp)))
+    }
+
     pub(super) fn fetch_card(
         &self,
         s: &Settings,
@@ -114,7 +122,7 @@ impl State {
         let stamp = fs::stamp(&path)?;
         ensure!(
             stamp.size == row.bytes
-                && stamp.links == 1
+                && self.restored_links(s, row, stamp)?
                 && fs::copy_hash(&path, &stamp, &mut std::io::sink(), |_| task.check())?
                     == row.sha256,
             "文件写回后发生变化，已取消打开"
@@ -145,7 +153,7 @@ impl RestoredCard {
                 && state.record(&r.target, &r.id)? == *r
                 && state.paths(&s, r)?.first() == Some(&self.path)
                 && can_open(r.name())
-                && self.stamp.links == 1
+                && state.restored_links(&s, r, self.stamp)?
                 && fs::stamp(&self.path)? == self.stamp,
             "取回文件已变化，未自动打开"
         );

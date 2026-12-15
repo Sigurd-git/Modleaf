@@ -65,10 +65,35 @@ the normal WeChat controls available.
   the matching bubble. The point is discarded on claim. Another WeChat click
   invalidates the in-flight request. Loss of focus, a disabled tap, or a
   conversation change cannot start a new request from an old hit.
-- No keyboard input, pointer motion, screen captures or input fields are
-  requested. The observer does not log coordinates, titles or filenames. It
+- The click observer does not request keyboard input, pointer motion, screen
+  captures or input fields. It never logs coordinates, titles or filenames. It
   never invokes Receive or downloads anything. Its only action is pressing
   the validated close button after the host has verified the restored file.
 - Builds outside macOS return unsupported. Automated unit tests exercise
   format parsing and simulated observation history without opening WeChat.
   Real window behavior is a separate integration check.
+
+## Idle history lookup
+
+The desktop host suspends the click observer before starting a search.
+A separate worker checks for physical activity using idle durations, button
+state and event counters. Automatic visits require the signed WeChat app to
+already be in front. An explicit backfill may activate it. Keep the main window
+available and keep local originals in place. Search windows and Finder can
+become visible, and the pointer can move. The worker returns the pointer only
+while its original user-input baseline still holds.
+
+The combined search bar receives a generic extension. Filenames go only to a
+verified search field on the new, separate history window. The adapter never
+uses a conversation editor, enters text as keystrokes, opens a result, or uses
+the clipboard. It selects a conversation result, checks the file label twice,
+then uses the exact reveal-in-Finder menu item. A newly focused Finder window
+must have one selected file URL matching the expected absolute path. If a
+folder is already open or a check fails, no hit is issued. A user gesture stops
+the visit. A window the user has taken over stays open.
+
+The adapter supplies only ephemeral evidence. The archive engine rehashes
+the file and checks the version, local account, all profiles, hard links and
+consent before writing a keyed, device-local proof. This path cannot initiate
+a transfer. The normal click observer requires a new baseline after a visit,
+and explicitly rejects the adapter's own marked events.

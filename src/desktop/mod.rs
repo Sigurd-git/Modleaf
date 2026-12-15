@@ -108,6 +108,7 @@ struct Desktop {
     interrupted: Option<Dialog>,
     dialog: Option<Dialog>,
     watcher: Option<Watcher>,
+    association: crate::association::queue::Queue,
     watch_notice: String,
     cards: Option<WeChatIndex>,
     cards_dirty: bool,
@@ -180,6 +181,7 @@ impl Desktop {
             interrupted: None,
             dialog: None,
             watcher: None,
+            association: Default::default(),
             watch_notice: String::new(),
             cards: None,
             cards_dirty: false,
@@ -287,6 +289,7 @@ impl Desktop {
             }
             Err(e) => {
                 self.watcher = None;
+                self.association.cancel();
                 self.settings = Settings::default();
                 self.transient.clear();
                 self.library = Library::default();

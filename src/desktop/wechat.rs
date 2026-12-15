@@ -72,6 +72,7 @@ fn count_button(
 
 impl Desktop {
     pub(super) fn restart_watch(&mut self) {
+        self.association.reset();
         self.watcher = None;
         self.watch_notice.clear();
         if self.settings.recall_enabled {
@@ -90,14 +91,45 @@ impl Desktop {
         #[cfg(not(target_os = "macos"))]
         ctx.request_repaint_after(Duration::from_millis(180));
         if !leaf_wx_observer::trusted() {
+            self.association.cancel();
             self.watcher = None;
             self.watch_notice = "辅助功能权限已关闭。授权后请刷新。".into();
             ctx.request_repaint();
             return;
         }
-        if (self.closing || self.dialog.is_some() || self.job.is_some() || self.reader.is_some())
-            && w.suspend_if_idle()
-        {
+        let busy =
+            self.closing || self.dialog.is_some() || self.job.is_some() || self.reader.is_some();
+        let searching = self.association.searching();
+        let result = self.association.poll(
+            &self.state,
+            &self.settings,
+            !busy && w.progress().is_none(),
+            || w.suspend_if_idle(),
+        );
+        if searching || self.association.searching() || self.association.requested() {
+            ctx.request_repaint_after(Duration::from_millis(270));
+        }
+        if searching && !self.association.searching() {
+            w.suspend_if_idle();
+            self.cards = None;
+            self.cards_dirty = true;
+            ctx.request_repaint();
+        }
+        if !matches!(result, Ok(None)) {
+            let prev = self.event_origin.replace((Page::WeChat, None));
+            match result {
+                Ok(Some(line)) => self.report(false, line),
+                Err(e) => self.report(true, e.to_string()),
+                _ => {}
+            }
+            self.event_origin = prev;
+            ctx.request_repaint();
+            return;
+        }
+        if self.association.searching() {
+            return;
+        }
+        if busy && w.suspend_if_idle() {
             return;
         }
         let active = w.target().map(str::to_owned);
@@ -133,6 +165,66 @@ impl Desktop {
         }
         self.event_origin = previous;
     }
+    fn lookup_controls(&mut self, ui: &mut Ui) {
+        let idle = !self.busy();
+        full(ui, |ui| {
+            let paused = self.settings.pause_wechat_search;
+            let manual = self.association.requested();
+            let active = self.association.searching();
+            ui.horizontal(|ui| {
+                ui.label(title(if manual {
+                    "补关联已有归档"
+                } else {
+                    "备份后自动关联"
+                }));
+                pill(
+                    ui,
+                    if active {
+                        "核对中"
+                    } else if manual {
+                        "等待空闲"
+                    } else if paused {
+                        "已暂停"
+                    } else {
+                        "空闲时运行"
+                    },
+                    active || manual || !paused,
+                );
+                right(ui, |ui| {
+                    let mut enabled = !paused;
+                    if !manual
+                        && switch(ui, idle && !active, &mut enabled, "切换备份后空闲关联").changed()
+                    {
+                        let mut s = self.settings.clone();
+                        s.pause_wechat_search = !enabled;
+                        self.save(s);
+                    }
+                    if active || manual {
+                        if ui.button("停止本轮").clicked() {
+                            self.association.cancel();
+                        }
+                    } else if ui
+                        .add_enabled(idle, egui::Button::new("补关联已有归档"))
+                        .on_hover_text("核对所有位置中仍有本机原件的微信文档。不会下载或移动文件。")
+                        .clicked()
+                    {
+                        self.association.start();
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
+            ui.add(Label::new(caption(self.association.status(paused))).wrap());
+            let hint = if manual {
+                "搜索和访达窗口会短暂出现。核对时操作键鼠即可中断，已确认的关联会保留。"
+            } else if paused {
+                "手动补关联会在空闲 10 秒后切到微信。核对时不会下载、移动或删除文件。"
+            } else {
+                "微信在前台且电脑空闲 75 秒后，每批核对至多 3 份。手动补关联会切到微信，窗口可能短暂出现。"
+            };
+            ui.add(Label::new(caption(hint)).wrap());
+        });
+    }
+
     fn show_cards(&mut self, filter: Option<CardFilter>) {
         self.library.filter_cards(filter);
         self.navigate(Page::Library);
@@ -239,7 +331,7 @@ impl Desktop {
                 });
             }
             ui.label(caption(if index.verified == 0 {
-                "暂无匹配。新文件请在原件仍在时查看微信卡片。缺少来源的文件仍可手动取回。"
+                "缺少可核对的原件时，文件仍在归档里。点击上方数字可查看和手动取回。"
             } else {
                 "点上方数字查看文档。点击微信卡片时会再核对所有位置，图片和视频请从「归档文件」取回。"
             }));
@@ -301,7 +393,7 @@ impl Desktop {
                             self.report(
                                 false,
                                 if on {
-                                    "已开启，微信前台显示的文件会自动核对来源"
+                                    "已开启。备份后的原件可在微信空闲时核对来源。"
                                 } else {
                                     "已停止记录和自动取回微信文件"
                                 },
@@ -311,12 +403,14 @@ impl Desktop {
                 });
             });
             ui.label(caption(
-                "备份前后都可以自动关联。原件还在时，让卡片和上方时间同时出现在微信前台即可。",
+                "仅当你点击原卡片且微信弹出新的「接收文件」窗口时，才会尝试取回。",
             ));
-            ui.label(caption("只在点击缺失文件时下载。聊天、时间、文件名或大小对不上时，请从「归档文件」手动取回。"));
+            ui.label(caption(
+                "点击时需要看见卡片上方的时间。聊天、时间、名称或大小不符时，请从归档手动取回。",
+            ));
             ui.collapsing("匹配依据与隐私", |ui| {
-                ui.label(caption("微信没有提供消息编号。Modleaf 会比对聊天标题、卡片时间、显示大小及本机文件记录。若下载时间不同，正常点开原件时还可用预览里的文件名核对。"));
-                ui.label(caption("本机只保存来源摘要和分钟，不上传聊天标题。遇到已知重名冲突会停止。若另一份同名同大小的文件恰好在同一分钟下载，仍有误配风险。"));
+                ui.label(caption("核对聊天、消息时间、文件名、访达选中的路径和文件内容。搜索结果省略大小时，用原件字节数核实。关联时不会下载。"));
+                ui.label(caption("本机关联记录只保留带密钥的摘要和时间，不保存聊天标题。正常浏览时也能根据卡片、微信的下载时间或预览关联。微信未提供消息编号，同名同大小且时间恰好一致仍有误配风险。"));
             });
             if let Some(line) = issue {
                 ui.add_space(2.);
@@ -342,6 +436,9 @@ impl Desktop {
                 ui.add(Label::new(caption(&self.watch_notice)).wrap());
             }
         });
+        if self.watcher.is_some() {
+            self.lookup_controls(ui);
+        }
         self.card_totals(ui);
         full(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -129,6 +129,18 @@ pub enum Command {
     Recover { id: Option<String> },
     /// 在本机核对已确认来源的微信文件，不连接网盘
     WechatIndex,
+    /// 空闲时核对微信本地文件来源，默认只计数，不联网
+    WechatAssociate {
+        /// 包括已有归档中原件和版本都未变化的文件
+        #[arg(long)]
+        existing: bool,
+        /// 允许操作微信搜索和访达窗口，并保存已核实的关联
+        #[arg(long)]
+        apply: bool,
+        /// 本轮最多核对的原件数
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// 允许或停止所有聊天中的原卡片取回
     Recall {
         #[arg(long, required_unless_present = "off", conflicts_with = "off")]
@@ -351,6 +363,14 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
         })),
         Command::Watch{seconds}=>return crate::watcher::watch(state,&s,seconds,key),
         Command::WechatIndex=>return print(state.wechat_index(&task)?),
+        Command::WechatAssociate{existing,apply,limit}=>{
+            let scope = if existing {HistoryScope::Existing} else {HistoryScope::Backups};
+            let mut jobs=state.history_jobs(&s,scope,&task)?;
+            let available=jobs.len();
+            if let Some(n)=limit {jobs.truncate(n)}
+            if !apply || jobs.is_empty() {return print(serde_json::json!({"available":available,"planned":jobs.len(),"associated":0}))}
+            return crate::association::run_cli(state,&s,&task,jobs)
+        },
         Command::Recall{on, ..}=>{
             if on {
                 ensure!(!s.profiles.is_empty(), "请先添加存储位置");

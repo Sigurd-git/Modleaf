@@ -19,6 +19,9 @@ pub struct Settings {
     /// One explicit opt-in covers every WeChat conversation.
     #[serde(rename = "all_chats_recall")]
     pub recall_enabled: bool,
+    /// Pause idle lookups without changing click-to-retrieve authorization.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pause_wechat_search: bool,
 }
 impl Settings {
     pub fn selected(&self, id: Option<&str>) -> Result<&Profile> {

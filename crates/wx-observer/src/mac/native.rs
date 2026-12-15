@@ -12,6 +12,8 @@ use core_foundation::string::{CFString, CFStringRef};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::ns_string;
 
+pub(super) mod interaction;
+
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 const AX_VALUE_ERROR: u32 = 5;
@@ -128,7 +130,11 @@ pub(super) struct Requirement(CFType);
 
 impl Requirement {
     pub(super) fn new() -> Result<Self> {
-        let requirement = CFString::new(SIGNING_REQUIREMENT);
+        Self::compile(SIGNING_REQUIREMENT)
+    }
+
+    fn compile(requirement: &str) -> Result<Self> {
+        let requirement = CFString::new(requirement);
         let mut compiled = null();
         // SAFETY: The requirement string and writable out pointer are valid.
         let status = unsafe {
@@ -143,9 +149,19 @@ impl Requirement {
     }
 
     pub(super) fn verify(&self, process: Running) -> Result<()> {
+        let code = self.valid_code(process.pid)?;
+        self.verify_team(&code)
+    }
+
+    pub(super) fn finder(pid: i32) -> Result<()> {
+        Self::compile(r#"anchor apple and identifier "com.apple.finder""#)?.valid_code(pid)?;
+        Ok(())
+    }
+
+    fn valid_code(&self, pid: i32) -> Result<CFType> {
         // SAFETY: Security.framework provides this process-lifetime CFString.
         let pid_key = unsafe { CFString::wrap_under_get_rule(kSecGuestAttributePid) };
-        let attributes = CFDictionary::from_CFType_pairs(&[(pid_key, CFNumber::from(process.pid))]);
+        let attributes = CFDictionary::from_CFType_pairs(&[(pid_key, CFNumber::from(pid))]);
         let mut code = null();
         // SAFETY: Null selects the kernel as host. The attributes dictionary,
         // code out pointer, and compiled requirement have the expected types.
@@ -164,6 +180,10 @@ impl Requirement {
             status == 0,
             "the running WeChat signature or build is unsupported"
         );
+        Ok(code)
+    }
+
+    fn verify_team(&self, code: &CFType) -> Result<()> {
         // The Mac App Store leaf belongs to Apple rather than Tencent. Bind
         // both distribution routes to the team in the validated CodeDirectory.
         let mut static_code = null();
@@ -506,8 +526,8 @@ impl Ax {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct Rect {
-    origin: [f64; 2],
-    size: [f64; 2],
+    pub(super) origin: [f64; 2],
+    pub(super) size: [f64; 2],
 }
 
 impl Rect {

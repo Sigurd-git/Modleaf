@@ -21,13 +21,38 @@ pub fn wait_for_ui(duration: std::time::Duration) {
 #[cfg(any(target_os = "macos", test))]
 mod clock;
 #[cfg(any(target_os = "macos", test))]
+mod history_label;
+#[cfg(any(target_os = "macos", test))]
 mod state;
 
 #[cfg(target_os = "macos")]
 mod mac;
 
 #[cfg(target_os = "macos")]
-pub use mac::{Observer, request_permission, trusted};
+pub use mac::{Lookup, Observer, request_permission, search_idle_remaining, search_ready, trusted};
+
+#[cfg(target_os = "macos")]
+pub fn with_search<T>(
+    seconds: u64,
+    explicit: bool,
+    live: &dyn Fn() -> bool,
+    use_lookup: impl FnOnce(&mut Lookup<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    objc2::rc::autoreleasepool(|_| {
+        let mut lookup = Lookup::begin(seconds, explicit, live)?;
+        use_lookup(&mut lookup)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn search_idle_remaining(seconds: u64) -> u64 {
+    seconds
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn search_ready(_: u64, _: bool) -> bool {
+    false
+}
 
 /// Ephemeral file-card metadata. Never log titles or other chat contents.
 #[derive(Clone, Eq, PartialEq)]

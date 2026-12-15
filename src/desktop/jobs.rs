@@ -150,6 +150,7 @@ impl Desktop {
         let origin = job.origin.clone();
         *slot = None;
         if !reader && self.updates.take().is_some() {
+            self.association.refresh();
             self.cards_dirty = true;
             self.dirty = true;
             self.attempt_cache = None;
@@ -240,6 +241,7 @@ impl Desktop {
                 self.cards = Some(index);
             }
             Ok(Outcome::Updated(line, problems)) => {
+                self.association.refresh();
                 self.cards_dirty = true;
                 self.dirty = true;
                 self.issues(line, &problems);
@@ -452,13 +454,15 @@ impl Desktop {
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(90));
         }
-        if self.closing || self.busy() || self.dialog.is_some() {
+        if self.closing || self.busy() || self.dialog.is_some() || self.association.searching() {
             return;
         }
         // A list refresh takes the operation lock and suspends the click
         // observer. Coalesce background observations until this window gets
         // focus again. Scheduled jobs below still run while minimized.
-        let refresh_lists = self.watcher.is_none() || ctx.input(|i| i.focused);
+        let refresh_lists = self.watcher.is_none()
+            || ctx.input(|i| i.focused)
+            || (self.page == Page::WeChat && self.cards.is_none());
         if refresh_lists && self.cards_dirty && !self.settings.profiles.is_empty() {
             self.cards_dirty = false;
             self.cards = None;

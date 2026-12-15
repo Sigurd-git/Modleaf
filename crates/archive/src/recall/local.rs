@@ -85,6 +85,30 @@ impl LocalFiles {
         found
     }
 
+    /// Require the exact same file for every plausible form of the name
+    /// and rounded size, not just the form returned by the search.
+    pub(super) fn unambiguous_original(&self, r: &Record, path: &Path) -> bool {
+        if r.paths[0].split('/').next() != Some(&self.account) {
+            return false;
+        }
+        let labels = index::display_labels(r.bytes);
+        aliases(r.name()).all(|alias| {
+            let mut seen = false;
+            for entry in self.entries.get(&alias).into_iter().flatten() {
+                let Some(stamp) = entry.stamp else {
+                    return false;
+                };
+                if labels.iter().any(|l| fits(stamp.size, l)) {
+                    if seen || stamp != r.stamp || entry.path != path {
+                        return false;
+                    }
+                    seen = true;
+                }
+            }
+            seen
+        })
+    }
+
     pub(super) fn collision(&self, r: &Record, exact: Option<&str>) -> Result<bool> {
         ensure!(
             r.paths[0].split('/').next() == Some(&self.account),

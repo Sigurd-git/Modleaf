@@ -1,5 +1,8 @@
 mod click;
 mod native;
+mod search;
+pub use native::interaction::idle_remaining as search_idle_remaining;
+pub use search::{Lookup, ready as search_ready};
 
 fn trace(code: &'static str) {
     thread_local! { static LAST: Cell<&'static str> = const { Cell::new("") }; }

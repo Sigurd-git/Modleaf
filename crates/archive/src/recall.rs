@@ -1,6 +1,6 @@
 //! WeChat original-card recovery. A remote manifest alone grants no authority.
 mod origin;
-pub use origin::Card;
+pub use origin::{Card, HistoryJob, HistoryScope};
 mod index;
 pub use index::*;
 mod local;
@@ -127,9 +127,11 @@ impl State {
             "聊天、文件名或时间未能核对，未请求下载"
         );
         ensure!(
-            self.paths(s, r)?
-                .iter()
-                .all(|p| matches!(fs::maybe(p), Ok(None))),
+            self.paths(s, r)?.len() as u64 == r.stamp.links
+                && self
+                    .paths(s, r)?
+                    .iter()
+                    .all(|p| matches!(fs::maybe(p), Ok(None))),
             "原件已在本机或路径不可访问"
         );
         let keys: Vec<_> = aliases(r.name()).collect();

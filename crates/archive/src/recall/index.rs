@@ -45,7 +45,7 @@ impl State {
                 out.verified += 1;
             }
             let name = card_name(r.name());
-            let status = if r.paths.len() != 1 || r.migration.is_some() {
+            let status = if r.paths.len() != 1 || (r.migration.is_some() && minute.is_none()) {
                 out.multi_path += 1;
                 CardStatus::Multiple
             } else if !can_open(r.name()) || !can_open(&name) {
@@ -66,6 +66,15 @@ impl State {
                         } else {
                             CardStatus::Inaccessible
                         });
+                    }
+                    if self.paths(&s, r)?.len() as u64 != r.stamp.links
+                        || self
+                            .paths(&s, r)?
+                            .iter()
+                            .skip(1)
+                            .any(|p| !matches!(fs::maybe(p), Ok(None)))
+                    {
+                        return Ok(CardStatus::Inaccessible);
                     }
                     let files = local
                         .get_or_init(|| {
@@ -167,7 +176,21 @@ impl Cards {
         let mut catalog = Self::default();
         for p in &s.profiles {
             task.check()?;
-            for row in state.rows(&p.target)? {
+            let rows = state.rows(&p.target)?;
+            // Collapse a pair only when the signed local decision proves
+            // this exact original and this exact legacy hard link.
+            let superseded: std::collections::HashSet<_> = rows
+                .iter()
+                .filter_map(|r| {
+                    let m = r.migration.as_ref()?;
+                    state
+                        .origin(r, None)
+                        .ok()
+                        .flatten()
+                        .map(|_| m.original_id.clone())
+                })
+                .collect();
+            for row in rows.into_iter().filter(|r| !superseded.contains(&r.id)) {
                 if row.source != Source::Wechat {
                     continue;
                 }

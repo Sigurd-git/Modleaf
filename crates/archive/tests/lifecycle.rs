@@ -234,3 +234,269 @@ fn interruption_mid_copy_cannot_publish_manifest_and_preview_does_not_block_back
     assert_eq!(lab.state.settings()?, newer);
     Ok(())
 }
+
+fn history_card() -> Card {
+    Card {
+        chat: "Lab group".into(),
+        name: "notes.txt".into(),
+        size: "21B".into(),
+        minute: 26_678_401,
+    }
+}
+
+fn enable(state: &State) -> Result<Settings> {
+    let mut s = state.settings()?;
+    s.recall_enabled = true;
+    state.save(&s)?;
+    Ok(s)
+}
+
+#[test]
+fn backup_enqueues_only_local_receipts_and_signed_finder_selection_is_required() -> Result<()> {
+    let Lab {
+        tmp,
+        state,
+        p,
+        path,
+    } = setup()?;
+    let s = enable(&state)?;
+    let task = Task::default();
+    assert_eq!(state.connect(&p, "", &task)?.backup(None)?.added, 1);
+    let mut pending = state.history_jobs(&s, HistoryScope::Backups, &task)?;
+    assert_eq!(pending.len(), 1);
+    let job = pending.remove(0);
+    let c = history_card();
+    assert!(job.matches(&c));
+    assert!(
+        state
+            .associate_history(&job, &c, &path.with_file_name("elsewhere.txt"), &task)
+            .is_err()
+    );
+    let mut wrong = c.clone();
+    wrong.size = "22B".into();
+    assert!(state.associate_history(&job, &wrong, &path, &task).is_err());
+    let stopped = Task::default();
+    stopped.cancel();
+    assert!(state.associate_history(&job, &c, &path, &stopped).is_err());
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+
+    let fresh = State::new(&state.home, &tmp.path().canonicalize()?.join("fresh"))?;
+    fresh.save(&s)?;
+    assert_eq!(fresh.connect(&p, "", &task)?.sync()?.added, 1);
+    assert!(
+        fresh
+            .history_jobs(&s, HistoryScope::Backups, &task)?
+            .is_empty()
+    );
+    let old = fresh
+        .history_jobs(&s, HistoryScope::Existing, &task)?
+        .remove(0);
+    assert!(fresh.associate_history(&old, &c, &path, &task)?);
+    assert!(!fresh.associate_history(&old, &c, &path, &task)?);
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    assert_eq!(fresh.wechat_index(&task)?.present, 1);
+    assert!(state.associate_history(&job, &c, &path, &task)?);
+    assert!(
+        state
+            .history_jobs(&s, HistoryScope::Backups, &task)?
+            .is_empty()
+    );
+    assert!(state.match_card(&s, &c, &task).is_err());
+    let r = state.rows(&p.target)?.remove(0);
+    let seal = state
+        .root(&p.target)?
+        .join("wechat-search")
+        .join(r.filename());
+    let data = fs::read(&seal)?;
+    let text = String::from_utf8(data.clone())?;
+    assert!(!text.contains(&c.chat) && !text.contains(&c.name));
+    fs::remove_file(&path)?;
+    assert!(state.match_card(&s, &c, &task).is_ok());
+    for mut invalid in [c.clone(), c.clone()].into_iter().enumerate() {
+        if invalid.0 == 0 {
+            invalid.1.chat.push('x')
+        } else {
+            invalid.1.minute += 1
+        }
+        assert!(state.match_card(&s, &invalid.1, &task).is_err());
+    }
+    let mut changed: serde_json::Value = serde_json::from_slice(&data)?;
+    changed["minute"] = (c.minute + 1).into();
+    fs::write(&seal, serde_json::to_vec(&changed)?)?;
+    assert!(state.match_card(&s, &c, &task).is_err());
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    assert!(fresh.match_card(&s, &c, &task).is_ok());
+    Ok(())
+}
+
+#[test]
+fn interrupted_search_can_resume_but_a_completed_miss_requires_explicit_recheck() -> Result<()> {
+    let Lab {
+        tmp: _keep,
+        state,
+        p,
+        path,
+    } = setup()?;
+    let s = enable(&state)?;
+    let task = Task::default();
+    state.connect(&p, "", &task)?.backup(None)?;
+    let job = state
+        .history_jobs(&s, HistoryScope::Backups, &task)?
+        .remove(0);
+    let cancel = Task::default();
+    cancel.cancel();
+    assert!(state.keep_archive_only(&job, &cancel).is_err());
+    assert_eq!(
+        state.history_jobs(&s, HistoryScope::Backups, &task)?.len(),
+        1
+    );
+    state.keep_archive_only(&job, &task)?;
+    // A new process and even a matching passive observation cannot promote it.
+    let reopened = State::new(&state.home, &state.data)?;
+    // Put the preview inside the synthetic 2022-01 folder in every time zone.
+    let c = Card {
+        minute: 1_642_204_800 / 60,
+        ..history_card()
+    };
+    assert_eq!(reopened.observe_preview(&s, &c, &c.name)?, 1);
+    assert_eq!(reopened.wechat_index(&task)?.verified, 0);
+    assert!(
+        reopened
+            .history_jobs(&s, HistoryScope::Backups, &task)?
+            .is_empty()
+    );
+    let retry = reopened
+        .history_jobs(&s, HistoryScope::Existing, &task)?
+        .remove(0);
+    assert!(reopened.associate_history(&retry, &c, &path, &task)?);
+    assert_eq!(reopened.wechat_index(&task)?.present, 1);
+    assert!(
+        reopened
+            .history_jobs(&s, HistoryScope::Existing, &task)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_search_rechecks_settings_new_collisions_and_content() -> Result<()> {
+    let Lab {
+        tmp: _tmp,
+        state,
+        p,
+        path,
+    } = setup()?;
+    let s = enable(&state)?;
+    let task = Task::default();
+    state.connect(&p, "", &task)?.backup(None)?;
+    let job = state
+        .history_jobs(&s, HistoryScope::Backups, &task)?
+        .remove(0);
+    let c = history_card();
+    let mut paused = s.clone();
+    paused.recall_enabled = false;
+    state.save(&paused)?;
+    assert!(state.associate_history(&job, &c, &path, &task).is_err());
+    state.save(&s)?;
+    let other = path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("2024-01/NOTES(3).txt");
+    fs::create_dir_all(other.parent().unwrap())?;
+    fs::write(&other, fs::read(&path)?)?;
+    assert!(state.associate_history(&job, &c, &path, &task).is_err());
+    assert!(
+        state
+            .history_jobs(&s, HistoryScope::Existing, &task)?
+            .is_empty()
+    );
+    fs::remove_file(other)?;
+    fs::write(&path, b"an edited file version")?;
+    assert!(state.associate_history(&job, &c, &path, &task).is_err());
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    assert!(
+        state
+            .history_jobs(&s, HistoryScope::Existing, &task)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn only_the_proven_pair_of_hard_links_can_be_recalled() -> Result<()> {
+    let Lab {
+        tmp: _tmp,
+        state,
+        p,
+        path,
+    } = setup()?;
+    let s = enable(&state)?;
+    let task = Task::default();
+    let alias = "second/Message/MessageTemp/example/File/notes(1).txt";
+    let alt = legacy_root(&state.home).join(alias);
+    fs::create_dir_all(alt.parent().unwrap())?;
+    fs::hard_link(&path, &alt)?;
+    let mut archive = state.connect(&p, "", &task)?;
+    assert_eq!(archive.backup(None)?.added, 1);
+    let job = state
+        .history_jobs(&s, HistoryScope::Backups, &task)?
+        .remove(0);
+    let c = history_card();
+    assert!(state.associate_history(&job, &c, &path, &task)?);
+    assert_eq!(state.wechat_index(&task)?.present, 1);
+    let r = state.rows(&p.target)?.remove(0);
+    let linked = r.migrate(vec![alias.into()])?;
+    let Backend::Folder { vault } = &p.backend else {
+        unreachable!()
+    };
+    fs::remove_file(&path)?;
+    assert!(state.match_card(&s, &c, &task).is_err());
+    fs::remove_file(&alt)?;
+    // Neither link remains but the exact expanded manifest isn't published yet.
+    assert!(state.match_card(&s, &c, &task).is_err());
+    files::json(&vault.join(linked.manifest()), &linked, false)?;
+    assert_eq!(archive.sync()?.added, 1);
+    let ix = state.wechat_index(&task)?;
+    assert_eq!((ix.documents, ix.missing), (1, 1));
+    let choice = state.match_card(&s, &c, &task)?;
+    assert_eq!(choice.row(), &linked);
+    let restored = state.recall_choice(choice, "", &task, |_| Ok(true))?;
+    assert_eq!(restored.checked_path(&state)?, path);
+    assert_eq!(files::stamp(&path)?, files::stamp(&alt)?);
+    fs::remove_file(&alt)?;
+    assert!(restored.checked_path(&state).is_err());
+    Ok(())
+}
+
+#[test]
+fn absent_search_size_still_requires_the_exact_path_and_a_valid_click_size() -> Result<()> {
+    let Lab {
+        tmp: _tmp,
+        state,
+        p,
+        path,
+    } = setup()?;
+    let s = enable(&state)?;
+    let t = Task::default();
+    state.connect(&p, "", &t)?.backup(None)?;
+    let job = state.history_jobs(&s, HistoryScope::Backups, &t)?.remove(0);
+    let mut evidence = history_card();
+    evidence.size.clear();
+    assert!(job.matches(&evidence));
+    assert!(
+        state
+            .associate_history(&job, &evidence, &path.with_file_name("notes(1).txt"), &t)
+            .is_err()
+    );
+    assert!(state.associate_history(&job, &evidence, &path, &t)?);
+    assert!(!state.associate_history(&job, &evidence, &path, &t)?);
+    fs::remove_file(&path)?;
+    assert!(state.match_card(&s, &evidence, &t).is_err());
+    let mut wrong = history_card();
+    wrong.size = "20B".into();
+    assert!(state.match_card(&s, &wrong, &t).is_err());
+    assert!(state.match_card(&s, &history_card(), &t).is_ok());
+    Ok(())
+}

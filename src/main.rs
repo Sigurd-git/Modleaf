@@ -1,3 +1,4 @@
+mod association;
 mod cli;
 #[cfg(feature = "desktop")]
 mod desktop;

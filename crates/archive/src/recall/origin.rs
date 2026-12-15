@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use zeroize::Zeroizing;
 
+mod history;
+pub use history::{HistoryJob, HistoryScope};
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Card {
     pub chat: String,
@@ -196,7 +199,7 @@ impl State {
         }
         r.validate(&r.target)?;
         let path = self.source(s, Source::Wechat)?.join(&r.paths[0]);
-        if original(&path, &r.stamp)?.is_none() {
+        if !matches!(r.stamp.links, 1 | 2) || fs::stamp(&path)? != r.stamp {
             return Ok(());
         }
         let receipt = Receipt {
@@ -207,7 +210,13 @@ impl State {
     }
 
     pub(super) fn origin(&self, r: &Record, card: Option<&Card>) -> Result<Option<i64>> {
-        if r.paths.len() != 1 || r.stamp.links != 1 || r.migration.is_some() {
+        if r.paths.len() != 1 {
+            return Ok(None);
+        }
+        if let Some(decision) = self.history_origin(r, card)? {
+            return Ok(decision);
+        }
+        if r.stamp.links != 1 || r.migration.is_some() {
             return Ok(None);
         }
         let Some(bytes) = fs::absent(fs::small(&self.receipt_path(r)?, 512))? else {
