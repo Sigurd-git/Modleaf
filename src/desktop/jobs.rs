@@ -33,7 +33,6 @@ pub(super) enum Outcome {
     Text(String, String, String),
     Created(PathBuf),
     Installed(String),
-    Imported(MigrationReport),
     Preview(Box<preview::Loaded>),
     Review(DialogInfo),
     Trim(usize),
@@ -269,11 +268,10 @@ impl Desktop {
                 );
                 self.library.scanned(report);
             }
-            Ok(Outcome::Imported(r)) => self.finish_import(r),
             Ok(Outcome::Preview(p)) => {
                 self.library.invalidate_thumbnail(&p.row);
                 if self.dialog.is_none() {
-                    self.dialog = Some(Dialog::Preview(Preview::new(ctx, *p)));
+                    self.dialog = Some(Dialog::Preview(Box::new(Preview::new(ctx, *p))));
                 }
             }
             Ok(Outcome::Trim(n)) => {
@@ -457,16 +455,23 @@ impl Desktop {
         if self.closing || self.busy() || self.dialog.is_some() {
             return;
         }
-        if self.cards_dirty && !self.settings.profiles.is_empty() {
+        // A list refresh takes the operation lock and suspends the click
+        // observer. Coalesce background observations until this window gets
+        // focus again. Scheduled jobs below still run while minimized.
+        let refresh_lists = self.watcher.is_none() || ctx.input(|i| i.focused);
+        if refresh_lists && self.cards_dirty && !self.settings.profiles.is_empty() {
             self.cards_dirty = false;
             self.cards = None;
-            self.start("离线匹配微信文件", true, |state, _, task| {
-                state.wechat_index(true, &task).map(Outcome::Cards)
+            self.start("离线匹配微信文件", true, |state, s, task| {
+                state
+                    .wechat_index_for(&task, s.selected.as_deref())
+                    .map(Outcome::Cards)
             });
             ctx.request_repaint();
             return;
         }
-        if self.dirty
+        if refresh_lists
+            && self.dirty
             && self.page == Page::Library
             && let Some(p) = self.selected().cloned()
         {

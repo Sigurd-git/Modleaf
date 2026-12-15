@@ -1,5 +1,4 @@
-//! Local provenance is deliberately separate from remote manifests, card
-//! display labels and the user's explicit per-chat permissions.
+//! Local index. A synchronized record can veto a match but cannot authorize one.
 use super::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -8,99 +7,23 @@ fn document(r: &Record) -> bool {
     r.source == Source::Wechat && r.media() == Media::Document
 }
 
-fn receipt(r: &Record) -> Result<String> {
-    // Pin the whole record. An ID, path or content hash in isolation can be
-    // shared with another account, archive, version or filename.
-    Ok(sha(serde_json::to_vec(r)?))
-}
-
 impl State {
-    fn receipt_path(&self, r: &Record) -> Result<PathBuf> {
-        ensure!(uuid(&r.id), "无效微信归档标识");
-        Ok(self
-            .root(&r.target)?
-            .join("wechat-cards-v1")
-            .join(format!("{}.sha256", r.id)))
-    }
-
-    pub(crate) fn card_verified(&self, r: &Record) -> Result<bool> {
-        let Some(bytes) = fs::absent(fs::small(&self.receipt_path(r)?, 64))? else {
-            return Ok(false);
-        };
-        Ok(bytes == receipt(r)?.as_bytes())
-    }
-
-    /// Called only for a document read and verified from the actual WeChat
-    /// root, or after an independent match against the original local store.
-    /// No remote inventory or incremental metadata check can issue a receipt.
-    pub(crate) fn remember_card(&self, s: &Settings, r: &Record) -> Result<()> {
-        if !document(r) || s.roots.contains_key(&Source::Wechat) {
-            return Ok(());
-        }
-        r.validate(&r.target)?;
-        let path = self.receipt_path(r)?;
-        if self.card_verified(r)? {
-            return Ok(());
-        }
-        fs::write(&path, receipt(r)?.as_bytes(), false)
-            .context("文件已备份，自动匹配凭据未能保存。请核对本机索引")
-    }
-
-    fn legacy_card(&self, p: &Profile, row: &Record) -> Result<bool> {
-        let Some(root) = &p.previous else {
-            return Ok(false);
-        };
-        // Never treat an arbitrary user-selected import, a remote folder, or
-        // a second copy inside the current cache as independent provenance.
-        let name = fs::filename(root)?;
-        if root.parent() != Some(self.legacy().as_path())
-            || name.len() != 36
-            || uuid::Uuid::try_parse(name).is_err()
-        {
-            return Ok(false);
-        }
-        let Some(bytes) = fs::absent(fs::small(&root.join(row.manifest()), LIMIT))? else {
-            return Ok(false);
-        };
-        let original = Record::decode(&bytes, &row.filename(), Some(&p.target))?;
-        Ok(original == *row)
-    }
-
-    // Only an exact, independent local record can populate an empty slot.
-    // A damaged or disagreeing receipt needs manual attention. Never replace
-    // it during import or a refresh, even if the old database still exists.
-    pub(crate) fn backfill_card(
-        &self,
-        s: &Settings,
-        r: &Record,
-        batch: &mut ImportBatch,
-    ) -> Result<bool> {
-        if !document(r) || s.roots.contains_key(&Source::Wechat) {
-            return Ok(false);
-        }
-        let path = self.receipt_path(r)?;
-        if !matches!(fs::maybe(&path), Ok(None))
-            || !self
-                .legacy_card(s.selected(Some(&r.target))?, r)
-                .unwrap_or(false)
-        {
-            return Ok(false);
-        }
-        batch.write(&path, receipt(r)?.as_bytes())?;
-        Ok(true)
-    }
-
     /// Rebuild the derived view from every profile, including untrusted and
     /// unsupported records as vetoes. This never connects to storage, reads
     /// attachment contents, creates chat permissions or enables a watcher.
-    pub fn wechat_index(&self, refresh: bool, task: &Task) -> Result<WeChatIndex> {
+    pub fn wechat_index(&self, task: &Task) -> Result<WeChatIndex> {
+        self.wechat_index_for(task, None)
+    }
+
+    /// Restrict only the visible totals. Conflicts are always checked
+    /// across the entire catalogue, even in another storage location.
+    pub fn wechat_index_for(&self, task: &Task, target: Option<&str>) -> Result<WeChatIndex> {
         task.check()?;
         let _guard = fs::lock(&self.data.join(".operation-lock"))?;
         let s = self.settings()?;
         let catalog = Cards::load(self, &s, task)?;
         let mut out = WeChatIndex::default();
         let regular = !s.roots.contains_key(&Source::Wechat);
-        let mut batch = ImportBatch::new(self);
         let root = plugin(Source::Wechat)
             .root(&self.home)
             .context("无法定位微信默认目录")?;
@@ -109,20 +32,16 @@ impl State {
         let local = std::cell::OnceCell::new();
         for r in &catalog.rows {
             task.check()?;
+            if target.is_some_and(|id| id != r.target) {
+                continue;
+            }
             if !document(r) {
                 out.other_media += 1;
                 continue;
             }
             out.documents += 1;
-            let verified = if self.card_verified(r).unwrap_or(false) {
-                true
-            } else if refresh && self.backfill_card(&s, r, &mut batch)? {
-                out.added += 1;
-                true
-            } else {
-                false
-            };
-            if verified {
+            let minute = self.origin(r, None).ok().flatten();
+            if minute.is_some() {
                 out.verified += 1;
             }
             let name = card_name(r.name());
@@ -132,7 +51,7 @@ impl State {
             } else if !can_open(r.name()) || !can_open(&name) {
                 out.unsupported += 1;
                 CardStatus::Unsupported
-            } else if !regular || !verified || s.disabled.contains(&Source::Wechat) {
+            } else if !regular || minute.is_none() || s.disabled.contains(&Source::Wechat) {
                 out.unverified += 1;
                 CardStatus::Unverified
             } else if !catalog.unique_display(r) {
@@ -141,8 +60,12 @@ impl State {
             } else {
                 let path = root.join(&r.paths[0]);
                 let check = || -> Result<CardStatus> {
-                    if fs::maybe(&path)?.is_some() {
-                        return Ok(CardStatus::Present);
+                    if let Some(stamp) = fs::maybe(&path)? {
+                        return Ok(if stamp == r.stamp || self.observation(r)? == Some(stamp) {
+                            CardStatus::Present
+                        } else {
+                            CardStatus::Inaccessible
+                        });
                     }
                     let files = local
                         .get_or_init(|| {
@@ -171,10 +94,9 @@ impl State {
             out.entries
                 .entry(r.target.clone())
                 .or_default()
-                .insert(r.id.clone(), status);
+                .insert(r.id.clone(), (status, minute));
         }
         out.candidates = out.present + out.missing + out.inaccessible;
-        batch.flush()?;
         task.check()?;
         Ok(out)
     }
@@ -196,10 +118,10 @@ impl CardStatus {
         match self {
             Self::Multiple => "关联多个路径，需手动取回",
             Self::Unsupported => "此格式不自动打开",
-            Self::Unverified => "本机备份依据或微信默认来源不可用",
+            Self::Unverified => "来源未确认，请手动取回",
             Self::Ambiguous => "文件名和显示大小有冲突",
-            Self::Missing => "可在微信点击后核对",
-            Self::Present => "本机已有文件",
+            Self::Missing => "本机缺失，已匹配微信卡片",
+            Self::Present => "已匹配，本机已有文件",
             Self::Inaccessible => "无法核实账号或本机文件",
         }
     }
@@ -210,7 +132,6 @@ pub struct WeChatIndex {
     pub documents: usize,
     pub other_media: usize,
     pub verified: usize,
-    pub added: usize,
     pub candidates: usize,
     pub present: usize,
     pub missing: usize,
@@ -222,12 +143,15 @@ pub struct WeChatIndex {
     /// Subset of ambiguous, detected against local attachments on disk.
     pub local_conflicts: usize,
     #[serde(skip)]
-    entries: BTreeMap<String, BTreeMap<String, CardStatus>>,
+    entries: BTreeMap<String, BTreeMap<String, (CardStatus, Option<i64>)>>,
 }
 
 impl WeChatIndex {
     pub fn status(&self, row: &Record) -> Option<CardStatus> {
-        self.entries.get(&row.target)?.get(&row.id).copied()
+        Some(self.entries.get(&row.target)?.get(&row.id)?.0)
+    }
+    pub fn displayed_minute(&self, row: &Record) -> Option<i64> {
+        self.entries.get(&row.target)?.get(&row.id)?.1
     }
 }
 

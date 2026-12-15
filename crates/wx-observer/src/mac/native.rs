@@ -391,24 +391,24 @@ impl Ax {
         Some((read(id), read(role), read(subrole)))
     }
 
-    pub(super) fn captions(&self, budget: &Budget, include_help: bool) -> Option<Vec<String>> {
+    pub(super) fn text(&self, key: &str, budget: &Budget) -> Option<String> {
+        self.attribute(key, budget)?
+            .downcast_into::<CFString>()
+            .map(|v| v.to_string())
+    }
+
+    pub(super) fn captions(&self, budget: &Budget) -> Option<Vec<String>> {
         let read = |value: Option<CFType>| {
             value
                 .and_then(CFType::downcast_into::<CFString>)
                 .map(|v| v.to_string())
         };
-        let labels = if include_help {
-            self.properties(["AXTitle", "AXValue", "AXDescription", "AXHelp"], budget)?
-                .into_iter()
-                .filter_map(read)
-                .collect()
-        } else {
+        Some(
             self.properties(["AXTitle", "AXValue", "AXDescription"], budget)?
                 .into_iter()
                 .filter_map(read)
-                .collect()
-        };
-        Some(labels)
+                .collect(),
+        )
     }
 
     pub(super) fn nodes(
@@ -526,6 +526,13 @@ impl Rect {
 
     fn is_window_size(self) -> bool {
         self.size[0] > 64.0 && self.size[1] > 55.0
+    }
+
+    pub(super) fn above(self, card: Self) -> bool {
+        self.valid()
+            && card.valid()
+            && self.origin[1] + self.size[1] <= card.origin[1] + 3.
+            && self.origin[1] + self.size[1] >= card.origin[1] - 64.
     }
 
     pub(super) fn near(self, other: Self) -> bool {

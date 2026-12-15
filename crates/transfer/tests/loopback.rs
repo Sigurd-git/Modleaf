@@ -87,7 +87,7 @@ fn exercise(case: &str, endpoint: &str, root: &str, disk: &Path, keys: Option<Pa
     drop(probe);
     let catalog = disk
         .join(DIRECTORY)
-        .join("harborleaf-transfer-v1")
+        .join("modleaf-transfer-v1")
         .join(IDENTITY);
     let old = catalog.join("records").join(ID);
     let compressed = catalog
@@ -259,7 +259,7 @@ fn independent_loopback() {
         let keys = (case == "sftp").then(|| side.join("known_hosts"));
         exercise(case, endpoint.trim(), root, &disk, keys);
         eprintln!(
-            "{case} passed old layout, new publication, read-back, conflicts and digest checks"
+            "{case} passed archive layout, new publication, read-back, conflicts and digest checks"
         );
     }
     let bad = fs::read_to_string(fixtures.join("ftps-wrong-host").join("endpoint")).unwrap();

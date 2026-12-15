@@ -37,8 +37,6 @@ pub fn manifest_name(name: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Policy {
-    #[serde(rename = "connectionID", skip_serializing_if = "Option::is_none")]
-    pub connection: Option<String>,
     pub directory: String,
     pub sources: BTreeSet<Source>,
     pub media: BTreeSet<Media>,
@@ -52,8 +50,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            connection: None,
-            directory: "Harborleaf-Archive".into(),
+            directory: "Modleaf-Archive".into(),
             sources: BTreeSet::new(),
             media: Media::ALL.into(),
             minimum_days: 90,
@@ -176,14 +173,11 @@ fn media(source: Source, paths: &[String]) -> Media {
         .map(|k| k.media)
         .unwrap_or(Media::Document)
 }
-fn swift_hash(v: &impl Serialize) -> Result<String> {
-    // Foundation's sorted-key JSON escapes "/" in paths.
-    Ok(sha(
-        serde_json::to_string(&serde_json::to_value(v)?)?.replace('/', "\\/")
-    ))
+fn metadata_hash(v: &impl Serialize) -> Result<String> {
+    Ok(sha(serde_json::to_vec(v)?))
 }
 fn version_id(v: &[String]) -> Result<String> {
-    let hash = swift_hash(&v)?;
+    let hash = metadata_hash(&v)?;
     Ok(Uuid::parse_str(&hash[..32])?
         .to_string()
         .to_ascii_uppercase())
@@ -217,7 +211,7 @@ impl Candidate {
         ];
         version.extend(self.paths.clone());
         if let Some(meta) = &self.session {
-            version.push(swift_hash(meta)?);
+            version.push(metadata_hash(meta)?);
         }
         let r = Record {
             id: version_id(&version)?,

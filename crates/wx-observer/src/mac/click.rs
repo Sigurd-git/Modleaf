@@ -1,5 +1,5 @@
 //! A passive, left-button-only tap scoped to the verified WeChat PID.
-//! Installed only for an allowed foreground chat. The callback never calls
+//! Installed only for a verified foreground chat. The callback never calls
 //! Accessibility, changes input, or queues events. Retain a single point for
 //! the current transition, then keep only whether it was interrupted.
 use super::native::Running;

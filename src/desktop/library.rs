@@ -1,6 +1,27 @@
 use super::*;
 
 const PAGE: usize = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CardFilter {
+    Status(CardStatus),
+    Manual,
+}
+impl CardFilter {
+    fn accepts(self, status: CardStatus) -> bool {
+        match self {
+            Self::Status(expected) => expected == status,
+            Self::Manual => !matches!(status, CardStatus::Present | CardStatus::Missing),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Status(status) => status.label(),
+            Self::Manual => "仅归档 · 手动取回",
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Default, Clone, Copy)]
 enum Sort {
     #[default]
@@ -25,7 +46,7 @@ struct Filter {
     src: Option<Source>,
     media: Option<Media>,
     only_missing: bool,
-    card: Option<CardStatus>,
+    card: Option<CardFilter>,
     all: bool,
     sort: Sort,
     dates: bool,
@@ -159,7 +180,7 @@ impl Library {
         self.filter_source(Source::Wechat);
         self.filter.media = Some(Media::Document);
     }
-    pub fn filter_cards(&mut self, status: Option<CardStatus>) {
+    pub fn filter_cards(&mut self, status: Option<CardFilter>) {
         self.wechat_cards();
         self.filter.all = true;
         self.filter.card = status;
@@ -210,7 +231,9 @@ impl Library {
                     || f.media.is_some_and(|m| r.media() != m)
                     || f.only_missing && !self.index.missing[i]
                     || f.card.is_some_and(|filter| {
-                        cards.and_then(|index| index.status(r)) != Some(filter)
+                        !cards
+                            .and_then(|index| index.status(r))
+                            .is_some_and(|status| filter.accepts(status))
                     })
                 {
                     return None;
@@ -408,18 +431,16 @@ impl Desktop {
         ui.horizontal(|ui| {
             ui.label(title("归档文件").size(24.));
             if let Some(p) = self.selected() {
-                let live = !matches!(p.backend, Backend::Detached);
                 let name = if p.backend.direct() {
                     "同步网盘清单"
                 } else {
                     "同步清单"
                 };
                 right(ui, |ui| {
-                    if live
-                        && ui
-                            .add_enabled(idle, primary(name))
-                            .on_hover_text("只补回缺少的记录，不还原文件")
-                            .clicked()
+                    if ui
+                        .add_enabled(idle, primary(name))
+                        .on_hover_text("只补回缺少的记录，不还原文件")
+                        .clicked()
                     {
                         self.operation(OperationKind::Sync);
                     }
@@ -439,18 +460,6 @@ impl Desktop {
         let Some(p) = self.selected().cloned() else {
             return;
         };
-        let live = !matches!(p.backend, Backend::Detached);
-        if !live {
-            ui.horizontal_wrapped(|ui| {
-                pill(ui, "仅本机清单", false);
-                ui.label(caption(
-                    "可搜索并查看已缓存的预览。连接归档后可以取回原件。",
-                ));
-                if ui.button("设置连接").clicked() {
-                    self.navigate(Page::Locations);
-                }
-            });
-        }
         if self.library.index.target != p.target {
             full(ui, |ui| {
                 if !idle || dirty {
@@ -604,11 +613,7 @@ impl Desktop {
                     row(
                         ui,
                         "还没有归档文件",
-                        if live {
-                            "可以先扫描本机。已在其他 Mac 上备份过，请点右上角同步清单。"
-                        } else {
-                            "请先连接原来的存储位置，或选择一个可写的位置进行备份。"
-                        },
+                        "可以先扫描本机。已在其他 Mac 上备份过，请点右上角同步清单。",
                     );
                 } else {
                     row(
@@ -678,9 +683,7 @@ impl Desktop {
                 agree: false,
             });
         }
-        if live {
-            l.thumbnails.option(ui);
-        }
+        l.thumbnails.option(ui);
         self.file_rows(ui, &p, release);
         if no_selection {
             self.report(false,"没有可释放的附件。请检查本机是否有原件，以及对应应用是否已启用并加入此位置的备份计划。");
@@ -707,10 +710,8 @@ impl Desktop {
         const HEIGHT: f32 = 52.;
         const GAP: f32 = 5.;
         let mut request = None;
-        let mut bind = None;
         let mut trim = None;
         let busy = self.busy();
-        let live = !matches!(p.backend, Backend::Detached);
         let can_preview = self.can_preview() && self.dialog.is_none();
         let l = &mut self.library;
         let mut visible = vec![];
@@ -755,125 +756,304 @@ impl Desktop {
         if pos != selected {
             l.chosen = Some(l.index.items[l.results[selected]].id.clone());
         }
-        ui.columns(2,|columns|{
-            let list=&mut columns[0];
-            list.spacing_mut().item_spacing.y=GAP;
-            let mut scroll=ScrollArea::vertical().id_salt(("records",&p.target)).max_height(h).auto_shrink([false,false]);
-            if std::mem::take(&mut l.reveal){
-                let offset=(selected as f32*(HEIGHT+GAP)-(h-HEIGHT)*0.5).max(0.);
-                scroll=scroll.vertical_scroll_offset(offset);
+        ui.columns(2, |columns| {
+            let list = &mut columns[0];
+            list.spacing_mut().item_spacing.y = GAP;
+            let mut scroll = ScrollArea::vertical()
+                .id_salt(("records", &p.target))
+                .max_height(h)
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut l.reveal) {
+                let offset = (selected as f32 * (HEIGHT + GAP) - (h - HEIGHT) * 0.5).max(0.);
+                scroll = scroll.vertical_scroll_offset(offset);
             }
-            scroll.show_rows(list,HEIGHT,l.results.len(),|ui,range|{
-                for row in range{
-                    let i=l.results[row];
-                    let r=&l.index.items[i];
-                    let active=selected==row;
-                    let on=l.marked.contains(&r.id);
-                    ui.push_id(&r.id,|ui|{
-                        let w=ui.available_width();
-                        let (rect,_)=ui.allocate_exact_size(vec2(w,HEIGHT),egui::Sense::hover());
-                        let check=release&&l.eligible.contains(&r.id);
-                        let mut hit=rect;
-                        if check {hit.min.x+=39.;}
-                        let area=ui.interact(hit,ui.id().with("record"),egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("{}\n{}\n双击预览",r.title(),r.paths.join("\n")));
-                        area.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,ui.is_enabled(),active,r.title()));
-                        let stroke=if active||area.has_focus(){BRIGHT}else{EDGE};
-                        ui.painter().rect_filled(rect,9.,if active{MINT}else if area.hovered(){RAIL}else{WHITE});
-                        ui.painter().rect_stroke(rect,9.,egui::Stroke::new(1.,stroke),egui::StrokeKind::Inside);
-                        if area.has_focus(){l.list_focus=Some(area.id);}
-                        if area.clicked(){
-                            selected=row;l.chosen=Some(r.id.clone());l.list_focus=Some(area.id);
+            scroll.show_rows(list, HEIGHT, l.results.len(), |ui, range| {
+                for row in range {
+                    let i = l.results[row];
+                    let r = &l.index.items[i];
+                    let active = selected == row;
+                    let on = l.marked.contains(&r.id);
+                    ui.push_id(&r.id, |ui| {
+                        let w = ui.available_width();
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(w, HEIGHT), egui::Sense::hover());
+                        let check = release && l.eligible.contains(&r.id);
+                        let mut hit = rect;
+                        if check {
+                            hit.min.x += 39.;
                         }
-                        if area.double_clicked()&&can_preview{request=Some(OperationKind::Preview(r.clone()));}
-                        let inside=rect.shrink2(vec2(9.,4.));
-                        let mut entry=ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(egui::Layout::left_to_right(Align::Center)));
-                        entry.spacing_mut().item_spacing.x=7.;
-                        if check{
-                            let mut checked=on;
-                            let response=entry.add_enabled(!busy,egui::Checkbox::without_text(&mut checked)).on_hover_text("勾选以检查并释放本机原件");
-                            response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,!busy&&entry.is_enabled(),checked,format!("勾选 {}",r.title())));
-                            if response.changed(){
-                                if checked{l.marked.insert(r.id.clone());}else{l.marked.remove(&r.id);}
+                        let area = ui
+                            .interact(hit, ui.id().with("record"), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}\n{}\n双击预览",
+                                r.title(),
+                                r.paths.join("\n")
+                            ));
+                        area.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                active,
+                                r.title(),
+                            )
+                        });
+                        let stroke = if active || area.has_focus() {
+                            BRIGHT
+                        } else {
+                            EDGE
+                        };
+                        ui.painter().rect_filled(
+                            rect,
+                            9.,
+                            if active {
+                                MINT
+                            } else if area.hovered() {
+                                RAIL
+                            } else {
+                                WHITE
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            9.,
+                            egui::Stroke::new(1., stroke),
+                            egui::StrokeKind::Inside,
+                        );
+                        if area.has_focus() {
+                            l.list_focus = Some(area.id);
+                        }
+                        if area.clicked() {
+                            selected = row;
+                            l.chosen = Some(r.id.clone());
+                            l.list_focus = Some(area.id);
+                        }
+                        if area.double_clicked() && can_preview {
+                            request = Some(OperationKind::Preview(r.clone()));
+                        }
+                        let inside = rect.shrink2(vec2(9., 4.));
+                        let mut entry = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inside)
+                                .layout(egui::Layout::left_to_right(Align::Center)),
+                        );
+                        entry.spacing_mut().item_spacing.x = 7.;
+                        if check {
+                            let mut checked = on;
+                            let response = entry
+                                .add_enabled(!busy, egui::Checkbox::without_text(&mut checked))
+                                .on_hover_text("勾选以检查并释放本机原件");
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Checkbox,
+                                    !busy && entry.is_enabled(),
+                                    checked,
+                                    format!("勾选 {}", r.title()),
+                                )
+                            });
+                            if response.changed() {
+                                if checked {
+                                    l.marked.insert(r.id.clone());
+                                } else {
+                                    l.marked.remove(&r.id);
+                                }
                             }
                         }
-                        if entry.is_rect_visible(rect)&&preview::supported_picture(r)&&r.bytes<=512*1024*1024{visible.push(i);}
-                        l.thumbnails.draw(&mut entry,r);
-                        let mut names=entry.new_child(egui::UiBuilder::new().max_rect(entry.available_rect_before_wrap().shrink2(vec2(0.,3.))).layout(egui::Layout::top_down(Align::Min)));
-                        names.spacing_mut().item_spacing.y=3.;
-                        names.add(Label::new(RichText::new(file_title(r)).size(14.5).color(if active{LEAF}else{INK})).selectable(false).truncate());
-                        let presence=l.index.availability[i];
-                        names.add(Label::new(caption(format!("{}  ·  {}  ·  {}",date(r.stamp.mtime).split(' ').next().unwrap_or(""),human(r.bytes),presence.label())).size(12.5)).selectable(false).truncate());
+                        if entry.is_rect_visible(rect)
+                            && preview::supported_picture(r)
+                            && r.bytes <= 512 * 1024 * 1024
+                        {
+                            visible.push(i);
+                        }
+                        l.thumbnails.draw(&mut entry, r);
+                        let mut names = entry.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(entry.available_rect_before_wrap().shrink2(vec2(0., 3.)))
+                                .layout(egui::Layout::top_down(Align::Min)),
+                        );
+                        names.spacing_mut().item_spacing.y = 3.;
+                        names.add(
+                            Label::new(RichText::new(file_title(r)).size(14.5).color(if active {
+                                LEAF
+                            } else {
+                                INK
+                            }))
+                            .selectable(false)
+                            .truncate(),
+                        );
+                        let presence = l.index.availability[i];
+                        names.add(
+                            Label::new(
+                                caption(format!(
+                                    "{}  ·  {}  ·  {}",
+                                    date(r.stamp.mtime).split(' ').next().unwrap_or(""),
+                                    human(r.bytes),
+                                    presence.label()
+                                ))
+                                .size(12.5),
+                            )
+                            .selectable(false)
+                            .truncate(),
+                        );
                     });
                 }
             });
-            let side=&mut columns[1];
-            let i=l.results[selected];
-            let r=&l.index.items[i];
-            ScrollArea::vertical().max_height(h).auto_shrink([false,true]).id_salt(("inspector",&r.id)).show(side,|side|{
-                full(side,|ui|{
-                    ui.horizontal(|ui|{
-                        mark(ui,r.source,32.);
-                        ui.label(title(r.source.label()));
-                        pill(ui,r.media().label(),false);
-                        right(ui,|ui|{ui.label(caption(format!("{} / {}",selected+1,l.results.len())));});
-                    });
-                    ui.add(Label::new(title(r.title()).size(15.)).wrap());
-                    let presence=l.index.availability[i];
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label(caption(human(r.bytes)));
-                        let tone=match presence{Presence::Original|Presence::Restored=>LEAF,Presence::Missing=>SOFT,_=>WARN};
-                        status(ui,presence.label(),tone);
-                    });
-                    ui.horizontal_wrapped(|ui|{
-                        let tip=if live{"下载到临时目录并校验，也可以按空格键"}else{"仅查看已校验的缓存，未缓存时请先连接归档"};
-                        if ui.add_enabled(can_preview,primary(if live{"预览"}else{"查看缓存"})).on_hover_text(tip).clicked(){
-                            request=Some(OperationKind::Preview(r.clone()));
-                        }
-                        if live{
-                            if ui.add_enabled(!busy,egui::Button::new("放回原位")).on_hover_text("核对内容后恢复到原路径，保留已有的不同文件").clicked(){request=Some(OperationKind::Restore(r.clone(),None));}
-                            if ui.add_enabled(!busy,egui::Button::new("另存为…")).clicked()&&let Some(folder)=rfd::FileDialog::new().set_title("选择导出文件夹，已有同名文件将保留").pick_folder(){
-                                request=Some(OperationKind::Restore(r.clone(),Some(folder)));
+            let side = &mut columns[1];
+            let i = l.results[selected];
+            let r = &l.index.items[i];
+            ScrollArea::vertical()
+                .max_height(h)
+                .auto_shrink([false, true])
+                .id_salt(("inspector", &r.id))
+                .show(side, |side| {
+                    full(side, |ui| {
+                        ui.horizontal(|ui| {
+                            mark(ui, r.source, 32.);
+                            ui.label(title(r.source.label()));
+                            pill(ui, r.media().label(), false);
+                            right(ui, |ui| {
+                                ui.label(caption(format!(
+                                    "{} / {}",
+                                    selected + 1,
+                                    l.results.len()
+                                )));
+                            });
+                        });
+                        ui.add(Label::new(title(r.title()).size(15.)).wrap());
+                        let presence = l.index.availability[i];
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(caption(human(r.bytes)));
+                            let tone = match presence {
+                                Presence::Original | Presence::Restored => LEAF,
+                                Presence::Missing => SOFT,
+                                _ => WARN,
+                            };
+                            status(ui, presence.label(), tone);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let tip = "下载到临时目录并校验，也可以按空格键";
+                            if ui
+                                .add_enabled(can_preview, primary("预览"))
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                request = Some(OperationKind::Preview(r.clone()));
                             }
-                            if ui.add_enabled(!busy,egui::Button::new(if p.backend.direct(){"核对网盘"}else{"核对归档"})).on_hover_text("读取整份归档，核对长度和 SHA-256").clicked(){request=Some(OperationKind::Verify(r.clone()));}
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("放回原位"))
+                                .on_hover_text("核对内容后恢复到原路径，保留已有的不同文件")
+                                .clicked()
+                            {
+                                request = Some(OperationKind::Restore(r.clone(), None));
+                            }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("另存为…"))
+                                .clicked()
+                                && let Some(folder) = rfd::FileDialog::new()
+                                    .set_title("选择导出文件夹，已有同名文件将保留")
+                                    .pick_folder()
+                            {
+                                request = Some(OperationKind::Restore(r.clone(), Some(folder)));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(if p.backend.direct() {
+                                        "核对网盘"
+                                    } else {
+                                        "核对归档"
+                                    }),
+                                )
+                                .on_hover_text("读取整份归档，核对长度和 SHA-256")
+                                .clicked()
+                            {
+                                request = Some(OperationKind::Verify(r.clone()));
+                            }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("清理预览"))
+                                .on_hover_text("只移除这份文件未编辑的预览副本")
+                                .clicked()
+                            {
+                                trim = Some(r.clone());
+                            }
+                        });
+                        if let Some(status) = self.cards.as_ref().and_then(|index| index.status(r))
+                        {
+                            ui.label(caption(format!("微信取回  ·  {}", status.label())));
+                            if let Some(minute) = self
+                                .cards
+                                .as_ref()
+                                .and_then(|index| index.displayed_minute(r))
+                            {
+                                ui.label(caption(format!(
+                                    "卡片时间  {}",
+                                    date(minute.saturating_mul(60))
+                                )));
+                            }
                         }
-                        if ui.add_enabled(!busy,egui::Button::new("清理预览")).on_hover_text("只移除这份文件未编辑的预览副本").clicked(){trim=Some(r.clone());}
-                        if r.source==Source::Wechat&&r.media()==Media::Document{
-                            let linked=self.settings.wechat.iter().any(|b|b.id==r.id&&b.target==r.target);
-                            let allowed=can_open(r.name())&&r.paths.len()==1&&r.migration.is_none();
-                            if ui.add_enabled(!busy&&allowed,egui::Button::new(if linked{"编辑微信关联…"}else{"单独授权原卡片…"})).on_disabled_hover_text("仅支持单一路径、可安全打开的微信原始文档，其他文件可手动取回").clicked(){bind=Some(r.clone());}
+                        if r.source.session() {
+                            ui.label(caption("恢复前请先结束正在写入的会话。应用索引保持原状。"));
                         }
-                    });
-                    if let Some(status)=self.cards.as_ref().and_then(|index| index.status(r)){
-                        ui.label(caption(format!("微信匹配  ·  {}", status.label())));
-                    }
-                    if r.source.session(){ui.label(caption("恢复前请先结束正在写入的会话。应用索引保持原状。"));}
-                    if r.name().ends_with(".dat"){ui.label(caption("微信专用图片请放回原位后在微信里查看。"));}
-                    if presence==Presence::Changed{ui.label(caption("文件信息有变化，放回前将校验内容，保留不同的本机原件。"));}
-                    ui.separator();
-                    ui.label(caption(format!("修改于  {}\n归档于  {}",date(r.stamp.mtime),date((r.archived as i64).saturating_add(APPLE_EPOCH)))));
-                    ui.collapsing("原始路径与校验信息",|ui|{
-                        for path in &r.paths{ui.add(Label::new(caption(path)).wrap());}
-                        if let Some(m)=&r.migration{for path in &m.paths{ui.add(Label::new(caption(path)).wrap());}}
-                        if let Some(s)=&r.session{ui.add(Label::new(&s.id).wrap());if let Some(project)=&s.project{ui.add(Label::new(caption(project)).wrap());}}
-                        ui.label(caption("SHA-256"));
-                        ui.add(Label::new(RichText::new(&r.sha256).monospace().size(12.)).wrap());
-                        ui.horizontal_wrapped(|ui|{
-                            let mut copied=false;
-                            if ui.button("复制原相对路径").clicked(){ui.ctx().copy_text(r.paths.join("\n"));copied=true;}
-                            if ui.button("复制 SHA-256").clicked(){ui.ctx().copy_text(r.sha256.clone());copied=true;}
-                            if ui.button("复制记录 ID").clicked(){ui.ctx().copy_text(r.id.clone());copied=true;}
-                            if copied{self.copied_at=Some(Instant::now());}
+                        if r.name().ends_with(".dat") {
+                            ui.label(caption("微信专用图片请放回原位后在微信里查看。"));
+                        }
+                        if presence == Presence::Changed {
+                            ui.label(caption(
+                                "文件信息有变化，放回前将校验内容，保留不同的本机原件。",
+                            ));
+                        }
+                        ui.separator();
+                        ui.label(caption(format!(
+                            "修改于  {}\n归档于  {}",
+                            date(r.stamp.mtime),
+                            date((r.archived as i64).saturating_add(APPLE_EPOCH))
+                        )));
+                        ui.collapsing("原始路径与校验信息", |ui| {
+                            for path in &r.paths {
+                                ui.add(Label::new(caption(path)).wrap());
+                            }
+                            if let Some(m) = &r.migration {
+                                for path in &m.paths {
+                                    ui.add(Label::new(caption(path)).wrap());
+                                }
+                            }
+                            if let Some(s) = &r.session {
+                                ui.add(Label::new(&s.id).wrap());
+                                if let Some(project) = &s.project {
+                                    ui.add(Label::new(caption(project)).wrap());
+                                }
+                            }
+                            ui.label(caption("SHA-256"));
+                            ui.add(
+                                Label::new(RichText::new(&r.sha256).monospace().size(12.)).wrap(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let mut copied = false;
+                                if ui.button("复制原相对路径").clicked() {
+                                    ui.ctx().copy_text(r.paths.join("\n"));
+                                    copied = true;
+                                }
+                                if ui.button("复制 SHA-256").clicked() {
+                                    ui.ctx().copy_text(r.sha256.clone());
+                                    copied = true;
+                                }
+                                if ui.button("复制记录 ID").clicked() {
+                                    ui.ctx().copy_text(r.id.clone());
+                                    copied = true;
+                                }
+                                if copied {
+                                    self.copied_at = Some(Instant::now());
+                                }
+                            });
                         });
                     });
+                    side.label(caption("↑ ↓ 选择文件    空格或双击预览    ⌘F 搜索"));
                 });
-                side.label(caption("↑ ↓ 选择文件    空格或双击预览    ⌘F 搜索"));
-            });
         });
         if let Some(r) = l.thumbnails.next(
             ui.ctx(),
             visible.iter().map(|&i| &l.index.items[i]),
-            can_preview && request.is_none() && bind.is_none() && trim.is_none(),
+            can_preview && request.is_none() && trim.is_none(),
         ) {
             let row = r.clone();
             l.thumbnails.start(
@@ -884,9 +1064,6 @@ impl Desktop {
                 self.transient.get(&p.target).cloned(),
                 row,
             );
-        }
-        if let Some(r) = bind {
-            self.dialog = Some(Dialog::Binding(Pairing::new(r, &self.settings)));
         }
         if let Some(r) = trim {
             self.start("检查预览副本", false, move |state, _, _| {
@@ -923,6 +1100,20 @@ impl Desktop {
             human(bytes)
         ));
         ui.label(caption("请完全退出对应应用。Modleaf 会核对所有本机链接，并从服务器读回每份文件校验 SHA-256。校验失败或文件变化时会跳过。"));
+        let manual = items
+            .iter()
+            .filter(|r| {
+                r.source == Source::Wechat
+                    && self.cards.as_ref().and_then(|index| index.status(r))
+                        != Some(CardStatus::Present)
+            })
+            .count();
+        if manual > 0 {
+            ui.colored_label(
+                WARN,
+                format!("有 {manual} 份微信文件尚未匹配原卡片，释放后请从「归档文件」手动取回。"),
+            );
+        }
         ScrollArea::vertical().max_height(165.).show(ui, |ui| {
             for r in items {
                 ui.label(format!(

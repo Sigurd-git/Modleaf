@@ -1,5 +1,6 @@
-//! WeChat click-to-restore. A local binding carries the user's choice of chat,
-//! account path and content digest. A remote manifest alone never grants it.
+//! WeChat original-card recovery. A remote manifest alone grants no authority.
+mod origin;
+pub use origin::Card;
 mod index;
 pub use index::*;
 mod local;
@@ -25,7 +26,7 @@ pub fn display_size(bytes: u64) -> String {
     unreachable!()
 }
 /// Match both truncation and nearest display rounding for *collision checks*.
-/// The captured window and explicit binding must additionally be byte-for-byte equal.
+/// The captured labels must also match the local observation exactly.
 fn fits(bytes: u64, label: &str) -> bool {
     let Some(i) = label.find(|c: char| !c.is_ascii_digit() && c != '.') else {
         return false;
@@ -115,91 +116,15 @@ pub fn valid_chat(title: &str) -> bool {
         && !title.chars().any(char::is_control)
 }
 
-impl Binding {
-    pub fn for_record(r: &Record, chat: &str, card: &str, size: &str) -> Result<Self> {
-        r.validate(&r.target)?;
-        ensure!(
-            r.source == Source::Wechat
-                && r.media() == Media::Document
-                && r.paths.len() == 1
-                && r.migration.is_none(),
-            "只能关联单一路径的微信文件卡片"
-        );
-        ensure!(
-            can_open(r.name()) && can_open(card),
-            "此类型不自动打开，请用手动取回"
-        );
-        ensure!(valid_chat(chat), "请填写微信中显示的完整聊天名称");
-        ensure!(
-            r.name() == card || card_name(r.name()) == card,
-            "卡片名称与附件不符"
-        );
-        ensure!(
-            fits(r.bytes, size),
-            "显示大小与文件大小不符，请按微信卡片填写，例如 4.0M"
-        );
-        let account = r.paths[0].split('/').next().unwrap();
-        Ok(Self {
-            target: r.target.clone(),
-            id: r.id.clone(),
-            hash: r.sha256.clone(),
-            chat: chat.into(),
-            account: account.into(),
-            name: card.into(),
-            size: size.into(),
-        })
-    }
-    pub fn matches(&self, chat: &str, name: &str, size: &str) -> bool {
-        self.chat == chat && self.name == name && self.size == size
-    }
-}
-impl Settings {
-    pub fn bind(&mut self, b: Binding) -> Result<()> {
-        ensure!(
-            !self
-                .wechat
-                .iter()
-                .any(|a| a.matches(&b.chat, &b.name, &b.size)
-                    && (a.id != b.id || a.target != b.target)),
-            "同一聊天中有无法区分的同名同大小文件，保留手动取回"
-        );
-        self.wechat.retain(|a| a.id != b.id || a.target != b.target);
-        if self.chat.is_empty() {
-            self.chat = b.chat.clone()
-        }
-        self.wechat.push(b);
-        Ok(())
-    }
-    pub fn binding(&self, chat: &str, name: &str, size: &str) -> Option<&Binding> {
-        if self.match_cards || !self.watches_chat(chat) {
-            return None;
-        }
-        let mut hits = self.wechat.iter().filter(|b| b.matches(chat, name, size));
-        let first = hits.next()?;
-        hits.next().is_none().then_some(first)
-    }
-}
-
 impl State {
-    pub fn resolve(&self, s: &Settings, b: &Binding, task: &Task) -> Result<Record> {
-        task.check()?;
-        ensure!(
-            s.binding(&b.chat, &b.name, &b.size) == Some(b),
-            "卡片未关联或自动取回已关闭"
-        );
-        let catalog = index::Cards::load(self, s, task)?;
-        let r = catalog.unique(&b.name, &b.size)?;
-        self.check_card(s, b, r, task)?;
-        Ok(r.clone())
-    }
-    fn check_card(&self, s: &Settings, b: &Binding, r: &Record, task: &Task) -> Result<()> {
+    fn check_card(&self, s: &Settings, b: &Card, r: &Record, task: &Task) -> Result<()> {
         ensure!(
             !s.roots.contains_key(&Source::Wechat),
             "自定义微信目录请手动取回"
         );
         ensure!(
-            Binding::for_record(r, &b.chat, &b.name, &b.size)? == *b,
-            "关联信息发生变化，请重新确认"
+            self.origin(r, Some(b))?.is_some(),
+            "聊天、文件名或时间未能核对，未请求下载"
         );
         ensure!(
             self.paths(s, r)?
@@ -223,40 +148,8 @@ impl State {
         );
         task.check()
     }
-    /// All checks precede connecting to a remote server. No auto-open happens
-    /// here. The observer still has to verify that the exact dialog is active.
-    pub fn recall(&self, b: &Binding, secret: &str, task: &Task) -> Result<(PathBuf, Stamp)> {
-        let settings = self.settings()?;
-        let profile = settings.selected(Some(&b.target))?;
-        let _guard = self.operation(profile)?;
-        ensure!(settings == self.settings()?, "设置已变更");
-        let row = self.resolve(&settings, b, task)?;
-        self.fetch_card(&settings, &row, secret, task, || {
-            ensure!(
-                settings == self.settings()? && self.resolve(&settings, b, task)? == row,
-                "设置或归档已变化，未下载文件"
-            );
-            Ok(())
-        })
-    }
-    pub fn ready_to_open(&self, b: &Binding, path: &Path, stamp: &Stamp) -> Result<()> {
-        let current = self.settings()?;
-        ensure!(
-            current.binding(&b.chat, &b.name, &b.size) == Some(b),
-            "自动取回已停用"
-        );
-        let r = self.record(&b.target, &b.id)?;
-        ensure!(
-            r.sha256 == b.hash
-                && self.paths(&current, &r)?.first().context("路径缺失")? == path
-                && can_open(r.name())
-                && fs::stamp(path)? == *stamp
-                && stamp.links == 1,
-            "取回的文件发生变化"
-        );
-        Ok(())
-    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

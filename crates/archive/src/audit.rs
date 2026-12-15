@@ -2,7 +2,7 @@ use crate::{files as fs, *};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -32,71 +32,6 @@ pub(crate) fn valid_stamp(stamp: &Stamp, record: &Record) -> bool {
         && stamp.links >= record.paths.len() as u64
         && (0..1_000_000_000).contains(&stamp.mnanos)
         && (0..1_000_000_000).contains(&stamp.cnanos)
-}
-
-#[derive(Default, Serialize)]
-pub struct Audit {
-    pub connections: usize,
-    pub policies: usize,
-    pub active_schedules: usize,
-    pub targets: usize,
-    pub valid: usize,
-    pub invalid: usize,
-    pub compressed: usize,
-    pub migrations: usize,
-    pub by_source: BTreeMap<Source, usize>,
-    pub unique_objects: usize,
-    pub gallery: usize,
-    pub pending: usize,
-}
-
-fn present(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
-fn group_id(name: &str) -> bool {
-    name.len() == 36 && uuid::Uuid::try_parse(name).is_ok()
-}
-
-fn check_layout(path: &Path) -> bool {
-    ["records", "releases", "policy.json"]
-        .into_iter()
-        .any(|name| present(&path.join(name)))
-}
-
-// macOS uses AttachmentArchive/<connection UUID>/records. Go desktops use
-// attachment-archive/<connection UUID>/<target hash>/records.
-pub fn groups(path: &Path) -> Result<Vec<PathBuf>> {
-    fs::directory(path, false)?;
-    if check_layout(path) {
-        return Ok(vec![path.to_owned()]);
-    }
-    let mut roots = Vec::new();
-    for candidate in fs::list(path)? {
-        let Ok(name) = fs::filename(&candidate) else {
-            continue;
-        };
-        if !group_id(name) && !valid_sha(name) {
-            continue;
-        }
-        if fs::directory(&candidate, false).is_err() {
-            // Let the importer count this group without following a link
-            // or losing the safely discoverable directories beside it.
-            roots.push(candidate);
-            continue;
-        }
-        if check_layout(&candidate) {
-            roots.push(candidate.clone());
-        }
-        if group_id(name) {
-            for nested in fs::list(&candidate)? {
-                if fs::filename(&nested).is_ok_and(valid_sha) {
-                    roots.push(nested);
-                }
-            }
-        }
-    }
-    Ok(roots)
 }
 
 pub fn entries(root: &Path, folder: &str) -> Result<Vec<PathBuf>> {
@@ -149,59 +84,60 @@ pub(crate) fn read_catalog(
     Ok((valid, invalid))
 }
 
-pub fn audit(root: &Path) -> Result<Audit> {
-    let mut report = Audit::default();
-    let mut targets = BTreeSet::new();
-    let mut objects = BTreeSet::new();
-    let mut rows = Vec::new();
-    for dir in groups(root)? {
-        if fs::directory(&dir, false).is_err() {
-            report.invalid += 1;
-            continue;
-        }
-        report.connections += 1;
-        match fs::absent(fs::small(&dir.join("policy.json"), LIMIT)) {
-            Ok(Some(data)) => match serde_json::from_slice::<Policy>(&data) {
-                Ok(policy) if policy.validate().is_ok() => {
-                    report.policies += 1;
-                    report.active_schedules += usize::from(policy.scheduled);
-                }
-                _ => report.invalid += 1,
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct Observation {
+    stamp: Stamp,
+    #[serde(rename = "recordID")]
+    record_id: String,
+}
+
+fn observation_name(row: &Record) -> String {
+    format!(
+        "{}.json",
+        sha(format!(
+            "{}\0{}/{}",
+            row.target,
+            row.source.key(),
+            row.paths[0]
+        ))
+    )
+}
+
+impl State {
+    pub(crate) fn observe(&self, row: &Record, stamp: Stamp) -> Result<()> {
+        row.validate(&row.target)?;
+        ensure!(valid_stamp(&stamp, row), "观察戳无效");
+        let path = self
+            .root(&row.target)?
+            .join("observed")
+            .join(observation_name(row));
+        fs::json(
+            &path,
+            &Observation {
+                stamp,
+                record_id: row.id.clone(),
             },
-            Ok(None) => {}
-            Err(_) => report.invalid += 1,
-        }
-        let target = fs::filename(&dir).ok().filter(|name| valid_sha(name));
-        match read_catalog(&dir, target) {
-            Ok((valid, invalid)) => {
-                report.invalid += invalid;
-                for (r, _) in valid {
-                    targets.insert(r.target.clone());
-                    objects.insert(r.sha256.clone());
-                    report.valid += 1;
-                    report.compressed += usize::from(r.compressed());
-                    report.migrations += usize::from(r.migration.is_some());
-                    *report.by_source.entry(r.source).or_default() += 1;
-                    rows.push(r);
-                }
-            }
-            Err(_) => report.invalid += 1,
-        }
-        match entries(&dir, "releases") {
-            Ok(files) => {
-                for file in files {
-                    if Pending::read(&file).is_ok() {
-                        report.pending += 1;
-                    } else {
-                        report.invalid += 1;
-                    }
-                }
-            }
-            Err(_) => report.invalid += 1,
-        }
+            true,
+        )
     }
-    report.targets = targets.len();
-    report.unique_objects = objects.len();
-    report.gallery = gallery(rows).len();
-    Ok(report)
+
+    /// A validated advisory stamp. It is never proof of the current local
+    /// file or of a verified server copy.
+    pub fn observation(&self, row: &Record) -> Result<Option<Stamp>> {
+        row.validate(&row.target)?;
+        let file = self
+            .root(&row.target)?
+            .join("observed")
+            .join(observation_name(row));
+        let Some(data) = fs::absent(fs::small(&file, LIMIT))? else {
+            return Ok(None);
+        };
+        let mark: Observation = serde_json::from_slice(&data)?;
+        ensure!(
+            mark.record_id == row.id && valid_stamp(&mark.stamp, row),
+            "观察戳与清单不匹配"
+        );
+        Ok(Some(mark.stamp))
+    }
 }

@@ -1,11 +1,10 @@
 use crate::{files as fs, *};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use leaf_archive_dav::Dav;
 use leaf_archive_stream::{Monitor, Phase};
 use leaf_archive_transfer::{Config, Transfer};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -109,24 +108,17 @@ impl Network {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Backend {
     Folder { vault: PathBuf },
-    Mounted { vault: PathBuf, slots: bool },
     Server { connection: Network },
-    Detached,
 }
 impl Backend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Folder { .. } => "文件夹",
-            Self::Mounted { .. } => "挂载路径 · 只读",
             Self::Server { connection } if connection.web() => "WebDAV",
             Self::Server { connection } if connection.endpoint.starts_with("sftp:") => "SFTP",
             Self::Server { connection } if connection.endpoint.starts_with("ftps:") => "FTPS",
             Self::Server { .. } => "FTP",
-            Self::Detached => "仅清单",
         }
-    }
-    pub fn writable(&self) -> bool {
-        matches!(self, Self::Folder { .. } | Self::Server { .. })
     }
     pub fn direct(&self) -> bool {
         matches!(self, Self::Server { .. })
@@ -138,8 +130,6 @@ pub struct Profile {
     pub target: String,
     pub backend: Backend,
     pub policy: Policy,
-    #[serde(default)]
-    pub previous: Option<PathBuf>,
 }
 impl Profile {
     pub fn validate(&self) -> Result<()> {
@@ -151,19 +141,14 @@ impl Profile {
             "归档名称或标识无效"
         );
         self.policy.validate()?;
-        ensure!(
-            self.backend.writable() || !self.policy.scheduled,
-            "请先连接可写的服务器"
-        );
         match &self.backend {
             Backend::Server { connection } => ensure!(
                 connection.identity(&self.policy.directory)? == self.target,
                 "连接与已有归档不符"
             ),
-            Backend::Mounted { vault, .. } | Backend::Folder { vault } => {
+            Backend::Folder { vault } => {
                 fs::absolute(vault)?;
             }
-            Backend::Detached => {}
         }
         Ok(())
     }
@@ -171,7 +156,7 @@ impl Profile {
         policy.validate()?;
         let base = fs::absolute(base)?;
         fs::directory(&base, false).context("请选择已经存在的目录")?;
-        let vault = base.join(&policy.directory).join("harborleaf-v1");
+        let vault = base.join(&policy.directory);
         fs::directory(&vault, true)?;
         let marker = vault.join(".modleaf-vault");
         let id = if let Some(bytes) = fs::absent(fs::small(&marker, 64))? {
@@ -181,7 +166,7 @@ impl Profile {
                 fs::list(&vault)?
                     .iter()
                     .all(|p| p.file_name().is_some_and(|s| s == ".DS_Store")),
-                "所选目录中有旧归档，请改用导入功能"
+                "目录里已有其他文件，请选择空目录或已有的 Modleaf 归档目录"
             );
             let id = sha(new_id());
             fs::write(&marker, id.as_bytes(), false)?;
@@ -192,7 +177,6 @@ impl Profile {
             target: id,
             backend: Backend::Folder { vault },
             policy,
-            previous: None,
         };
         p.validate()?;
         Ok(p)
@@ -203,7 +187,6 @@ impl Profile {
             target: connection.identity(&policy.directory)?,
             backend: Backend::Server { connection },
             policy,
-            previous: None,
         };
         p.validate()?;
         Ok(p)
@@ -226,27 +209,20 @@ impl Profile {
                 secret,
             )?
             .probe(),
-            Backend::Mounted { vault, .. } | Backend::Folder { vault } => {
+            Backend::Folder { vault } => {
                 self.open(secret)?;
                 let records = vault.join("records");
                 Ok(fs::absent(fs::directory(&records, false))?.is_some())
             }
-            Backend::Detached => bail!("这里只保存了本机清单。请先连接原服务器或挂载原目录。"),
         }
     }
     pub fn open(&self, secret: &str) -> Result<Box<dyn Store>> {
         self.validate()?;
         match &self.backend {
-            Backend::Folder { vault } => {
-                Ok(Box::new(Folder::open(vault, &self.target, false, true)?))
-            }
-            Backend::Mounted { vault, slots } => {
-                Ok(Box::new(Folder::open(vault, &self.target, *slots, false)?))
-            }
+            Backend::Folder { vault } => Ok(Box::new(Folder::open(vault, &self.target)?)),
             Backend::Server { connection } => {
                 connection.connect(&self.policy.directory, &self.target, secret)
             }
-            Backend::Detached => bail!("已保存本机清单，需先连接对应服务器或挂载目录"),
         }
     }
 }
@@ -318,74 +294,41 @@ remote!(Transfer);
 pub(crate) struct Folder {
     vault: PathBuf,
     target: String,
-    slots: bool,
-    writable: bool,
 }
 impl Folder {
-    pub fn open(vault: &Path, target: &str, slots: bool, writable: bool) -> Result<Self> {
+    pub fn open(vault: &Path, target: &str) -> Result<Self> {
         let f = Self {
             vault: fs::absolute(vault)?,
             target: target.into(),
-            slots,
-            writable,
         };
         f.check()?;
         Ok(f)
     }
     fn check(&self) -> Result<()> {
         fs::directory(&self.vault, false).context("归档目录不可用，请先挂载原来的磁盘")?;
-        if self.writable {
-            ensure!(
-                fs::small(&self.vault.join(".modleaf-vault"), 64)? == self.target.as_bytes(),
-                "磁盘身份不符，已停止读写"
-            );
-        } else {
-            fs::directory(&self.vault.join("records"), false)?;
-            fs::directory(&self.vault.join("objects"), false)?;
-        }
+        ensure!(
+            fs::small(&self.vault.join(".modleaf-vault"), 64)? == self.target.as_bytes(),
+            "磁盘身份不符，已停止读写"
+        );
         Ok(())
     }
     fn path(&self, k: &str) -> Result<PathBuf> {
         self.check()?;
         let (group, file) = k.split_once('/').context("无效的对象位置")?;
-        let slot = match group {
-            "records" if manifest_name(file) => {
-                format!("records/{}", file.strip_suffix(".json").unwrap_or(file))
-            }
-            "objects" if file.strip_suffix(".bin").is_some_and(valid_sha) => {
-                format!("objects/{}/{}", &file[..2], &file[..64])
-            }
-            _ => bail!("未知的归档文件名"),
-        };
-        if !self.slots {
-            return Ok(self.vault.join(k));
-        }
-        let mut commits = BTreeMap::new();
-        for item in fs::list(&self.vault.join(slot))? {
-            let n = fs::filename(&item)?;
-            if let Some((hash, nonce)) = n.split_once('-')
-                && valid_sha(hash)
-                && nonce.len() == 32
-                && nonce.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                if group == "objects" {
-                    ensure!(hash == &file[..64], "网盘分块标识不一致")
-                }
-                commits.insert(hash.to_string(), item);
-            }
-        }
-        ensure!(commits.len() == 1, "归档目录含多个互相冲突或尚未完成的版本");
-        let (hash, item) = commits.pop_first().unwrap();
-        if group == "records" {
-            ensure!(sha(fs::small(&item, LIMIT)?) == hash, "清单校验失败")
-        }
-        Ok(item)
+        ensure!(
+            match group {
+                "records" => manifest_name(file),
+                "objects" => file.strip_suffix(".bin").is_some_and(valid_sha),
+                _ => false,
+            },
+            "未知的归档文件名"
+        );
+        Ok(self.vault.join(k))
     }
 }
 impl Store for Folder {
     fn prepare(&mut self) -> Result<()> {
         self.check()?;
-        ensure!(self.writable, "旧挂载仅供取回，请配置直连后归档");
         for name in ["records", "objects"] {
             fs::directory(&self.vault.join(name), true)?;
         }
@@ -395,13 +338,8 @@ impl Store for Folder {
         self.check()?;
         let mut names = Vec::new();
         for p in fs::list(&self.vault.join("records"))? {
-            let n = fs::filename(&p)?;
-            let file = if self.slots && uuid(n) {
-                format!("{n}.json")
-            } else {
-                n.to_owned()
-            };
-            if manifest_name(&file) {
+            let file = fs::filename(&p)?;
+            if manifest_name(file) {
                 names.push(format!("records/{file}"))
             }
         }
@@ -440,7 +378,6 @@ impl Store for Folder {
         size: u64,
         monitor: Monitor,
     ) -> Result<()> {
-        ensure!(self.writable && !self.slots, "只有直连服务器可以写入旧库");
         let path = self.path(k)?;
         if !self.contains(k, size)? {
             let mut temp = NamedTempFile::new_in(path.parent().unwrap())?;

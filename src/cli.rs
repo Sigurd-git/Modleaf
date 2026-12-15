@@ -29,14 +29,6 @@ pub enum Command {
         #[command(subcommand)]
         action: Plugin,
     },
-    /// 只读检查旧版清单，输出数量
-    Audit { path: Option<PathBuf> },
-    /// 导入 Harborleaf 清单。自己的定时任务默认暂停
-    Import {
-        path: Option<PathBuf>,
-        #[arg(long)]
-        mount: Option<PathBuf>,
-    },
     /// 显示归档目标和当前状态
     Profiles,
     /// 只读测试位置和清单目录。不会上传，也不修改归档
@@ -135,28 +127,13 @@ pub enum Command {
     },
     /// 列出或恢复意外中断的释放操作
     Recover { id: Option<String> },
-    /// 将指定文件与微信中的完整聊天名称、卡片文件名和显示大小关联
-    Bind {
-        id: String,
-        #[arg(long)]
-        chat: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        size: Option<String>,
-    },
-    /// 离线统计微信原卡片匹配情况。--refresh 会对照本机旧库补登记
-    WechatIndex {
-        #[arg(long)]
-        refresh: bool,
-    },
-    /// 启用微信点开取回。--match-cards 仅为明确指定的聊天启用唯一匹配取回
+    /// 在本机核对已确认来源的微信文件，不连接网盘
+    WechatIndex,
+    /// 允许或停止所有聊天中的原卡片取回
     Recall {
-        #[arg(long, conflicts_with = "off")]
-        chat: Vec<String>,
-        #[arg(long, conflicts_with = "off")]
-        match_cards: bool,
-        #[arg(long)]
+        #[arg(long, required_unless_present = "off", conflicts_with = "off")]
+        on: bool,
+        #[arg(long, required_unless_present = "on")]
         off: bool,
     },
     /// 运行微信点开取回监听，默认持续到退出
@@ -337,18 +314,12 @@ fn plugins(state: &State, cmd: Plugin) -> Result<()> {
         }
     }
 }
-fn add(state: &State, s: &mut Settings, mut p: Profile) -> Result<()> {
+fn add(state: &State, s: &mut Settings, p: Profile) -> Result<()> {
     let old_settings = s.clone();
-    if let Some(old) = s.profiles.iter().find(|q| q.target == p.target) {
-        ensure!(
-            !old.backend.writable(),
-            "这个目标已经存在，请使用 configure 修改策略"
-        );
-        if p.policy.sources.is_empty() {
-            p.policy = old.policy.clone();
-        }
-        p.previous = old.previous.clone();
-    }
+    ensure!(
+        !s.profiles.iter().any(|q| q.target == p.target),
+        "这个目标已经存在，请使用 configure 修改计划"
+    );
     s.upsert(p)?;
     state.save_checked(Some(&old_settings), s)?;
     println!("归档位置已保存，未上传任何文件");
@@ -360,8 +331,6 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
     let original = s.clone();
     match cmd{
         Command::Plugin{action}=>return plugins(state,action),
-        Command::Audit{path:root}=>{let r=audit(&root.map(path).transpose()?.unwrap_or_else(||state.legacy()))?;print(&r)?;ensure!(r.invalid==0,"部分清单损坏");return Ok(())}
-        Command::Import{path:root,mount}=>return print(state.import(&root.map(path).transpose()?.unwrap_or_else(||state.legacy()),mount.map(path).transpose()?.as_deref())?),
         Command::Profiles=>return print(s.profiles.iter().map(|p|serde_json::json!({"name":p.label,"target":p.target,"kind":p.backend.label(),"scheduled":p.policy.scheduled,"sources":p.policy.sources,"records":state.inventory(&p.target).map(|(l,_)|l.len()).ok()})).collect::<Vec<_>>()),
         Command::Folder{path:base,label,rules}=>return add(state,&mut s,Profile::folder(label,&path(base)?,rules.apply(Policy::default())?)?),
         Command::Connect{endpoint,label,username,root,known_hosts,key_file,rules}=>{
@@ -376,26 +345,18 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
         }
         Command::Doctor=>return print(serde_json::json!({
             "accessibility":leaf_wx_observer::trusted(),
-            "bindings":s.wechat.len(),
             "enabled":s.recall_enabled,
             "profiles":s.profiles.len(),
-            "match_cards":s.match_cards,
-            "trusted_chats":s.trusted_chats.len(),
+            "scope":"all_chats",
         })),
         Command::Watch{seconds}=>return crate::watcher::watch(state,&s,seconds,key),
-        Command::WechatIndex{refresh}=>return print(state.wechat_index(refresh, &task)?),
-        Command::Recall{chat,match_cards,off}=>{
-            if off {s.recall_enabled=false;} else {
+        Command::WechatIndex=>return print(state.wechat_index(&task)?),
+        Command::Recall{on, ..}=>{
+            if on {
+                ensure!(!s.profiles.is_empty(), "请先添加存储位置");
                 ensure!(!s.disabled.contains(&Source::Wechat) && !s.roots.contains_key(&Source::Wechat), "请启用微信插件并使用默认目录");
-                ensure!(!chat.is_empty() && chat.iter().all(|c|valid_chat(c)), "请用 --chat 明确指定聊天名称，不能留空");
-                if match_cards {
-                    s.trusted_chats=chat.into_iter().collect();
-                } else {
-                    ensure!(chat.len()==1 && s.wechat.iter().any(|b|b.chat==chat[0]), "请选择一个已关联的聊天，或用 --match-cards 开启指定聊天自动匹配");
-                    s.chat=chat[0].clone();
-                }
-                s.match_cards=match_cards;s.recall_enabled=true;
             }
+            s.recall_enabled=on;
             return state.save_checked(Some(&original),&s)
         }
         _=>{}
@@ -567,26 +528,6 @@ pub fn run(state: &State, key: Option<&str>, cmd: Command) -> Result<()> {
                         .collect::<Vec<_>>(),
                 )
             }
-        }
-        Command::Bind {
-            id,
-            chat,
-            name,
-            size,
-        } => {
-            let r = row(&id)?;
-            s.bind(Binding::for_record(
-                &r,
-                &chat,
-                &name.unwrap_or_else(|| card_name(r.name())),
-                &size.unwrap_or_else(|| display_size(r.bytes)),
-            )?)?;
-            if s.match_cards {
-                s.match_cards = false;
-                s.recall_enabled = false;
-                s.chat = chat;
-            }
-            state.save_checked(Some(&original), &s)
         }
         _ => bail!("未知的操作"),
     }

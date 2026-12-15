@@ -10,7 +10,7 @@ impl ArchivePlugin for Wechat {
         "com.tencent.xinWeChat"
     }
     fn description(&self) -> &'static str {
-        "归档聊天文件、原视频和图片。自动匹配新旧文档，点开指定聊天里的文件卡片即可取回。"
+        "归档聊天文件、原视频和图片。所有聊天均可自动取回已核对来源的文件。"
     }
     fn root(&self, home: &Path) -> Option<PathBuf> {
         Some(home.join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"))

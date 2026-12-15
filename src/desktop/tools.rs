@@ -292,10 +292,6 @@ impl Desktop {
                     if ui.add(primary("选择存储位置")).clicked() {
                         self.navigate(Page::Locations);
                     }
-                    if ui.button("导入 Harborleaf").clicked() {
-                        self.storage.show_import = true;
-                        self.navigate(Page::Locations);
-                    }
                 });
             });
         }

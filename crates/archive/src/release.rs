@@ -42,10 +42,10 @@ fn restored_marker(state: &State, row: &Record) -> Result<PathBuf> {
         .join("restored")
         .join(format!("{}.json", row.id)))
 }
-fn held(paths: &[PathBuf], id: &str, prefix: &str) -> Result<Vec<PathBuf>> {
+fn held(paths: &[PathBuf], id: &str) -> Result<Vec<PathBuf>> {
     ensure!(uuid(id) && !paths.is_empty(), "无效的释放路径");
     let parent = paths[0].parent().context("找不到原目录")?;
-    let name = format!(".{prefix}-held-{id}");
+    let name = format!(".modleaf-held-{id}");
     let mut names = vec![parent.join(&name)];
     names.extend((0..paths.len()).map(|i| parent.join(format!("{name}-{i}"))));
     Ok(names)
@@ -70,7 +70,7 @@ fn protected_release(
         .iter()
         .map(|p| Location::at(p, false))
         .collect::<Result<Vec<_>>>()?;
-    let held_paths = held(paths, &row.id, "modleaf")?;
+    let held_paths = held(paths, &row.id)?;
     let saved = held_paths
         .iter()
         .map(|p| Location::at(p, false))
@@ -318,7 +318,7 @@ impl Archive<'_> {
         let mut second = None;
         if let Some(root) = external {
             let disk = ExternalDisk::open(root, source_dir, stamp.device)?;
-            let folder = root.join("Harborleaf-Archive").join(&row.id);
+            let folder = root.join("Modleaf-Archive").join(&row.id);
             fs::directory(&folder, true)?;
             let payload = folder.join("attachment");
             let meta = folder.join("record.json");
@@ -478,16 +478,14 @@ impl Recovery {
 
 fn recover_held(paths: &[PathBuf], r: &Record, stamp: Stamp, task: &Task) -> Result<bool> {
     let mut matches = vec![];
-    for prefix in ["modleaf", "harborleaf"] {
-        for path in held(paths, &r.id, prefix)? {
-            task.check()?;
-            if let Some(current) = fs::maybe(&path)? {
-                ensure!(
-                    current.same_file(&stamp),
-                    "临时文件与中断记录不一致，已保留"
-                );
-                matches.push(path);
-            }
+    for path in held(paths, &r.id)? {
+        task.check()?;
+        if let Some(current) = fs::maybe(&path)? {
+            ensure!(
+                current.same_file(&stamp),
+                "临时文件与中断记录不一致，已保留"
+            );
+            matches.push(path);
         }
     }
     let Some(path) = matches.first() else {
@@ -597,7 +595,7 @@ mod tests {
                 .iter()
                 .all(|p| stdfs::read(p).unwrap() == b"retained bytes")
         );
-        let saved = held(&paths, &r.id, "harborleaf")?;
+        let saved = held(&paths, &r.id)?;
         stdfs::hard_link(&paths[0], &saved[0])?;
         stdfs::rename(&paths[0], &saved[1])?;
         assert!(recover_held(&paths, &r, stamp, &Task::default())?);
@@ -612,13 +610,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let base = tmp.path().canonicalize()?;
         let state = State::new(&base.join("home"), &base.join("modleaf"))?;
-        let profile = Profile {
-            label: "fixture".into(),
-            target: sha("fixture target"),
-            backend: Backend::Detached,
-            policy: Policy::default(),
-            previous: None,
-        };
+        let profile = Profile::folder("fixture".into(), &base, Policy::default())?;
         let mut settings = Settings::default();
         settings.upsert(profile.clone())?;
         state.save(&settings)?;
@@ -652,10 +644,10 @@ mod tests {
     }
 
     #[test]
-    fn recovers_new_and_legacy_journals_without_connecting_to_detached_destination() -> Result<()> {
-        for prefix in ["harborleaf", "modleaf"] {
+    fn recovers_interrupted_journal_without_a_connection() -> Result<()> {
+        {
             let (_fixture, state, profile, row, paths) = recovery_fixture()?;
-            let held = held(&paths, &row.id, prefix)?;
+            let held = held(&paths, &row.id)?;
             stdfs::hard_link(&paths[0], &held[0])?;
             stdfs::rename(&paths[0], &held[1])?;
             assert_eq!(
@@ -680,7 +672,7 @@ mod tests {
     #[test]
     fn conflicting_local_names_and_missing_local_copy_preserve_journal() -> Result<()> {
         let (_fixture, state, profile, row, paths) = recovery_fixture()?;
-        let held = held(&paths, &row.id, "modleaf")?;
+        let held = held(&paths, &row.id)?;
         stdfs::hard_link(&paths[0], &held[0])?;
         stdfs::rename(&paths[0], &held[1])?;
         stdfs::write(&paths[0], b"different")?;

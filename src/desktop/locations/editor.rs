@@ -24,14 +24,7 @@ impl Desktop {
         let folder = matches!(p.backend, Backend::Folder { .. });
         let network = match &p.backend {
             Backend::Server { connection } => connection.clone(),
-            _ if folder => Network::default(),
-            _ => match self.state.suggested_network(p) {
-                Ok(connection) => connection.unwrap_or_default(),
-                Err(e) => {
-                    self.error(e);
-                    return;
-                }
-            },
+            _ => Network::default(),
         };
         self.new_editor(if folder {
             FormPage::Folder
@@ -192,7 +185,6 @@ impl Desktop {
             .and_then(|id| self.settings.profiles.iter().find(|p| p.target == *id))
             .cloned();
         let title = match (server, existing.as_ref()) {
-            (true, Some(p)) if !p.backend.writable() => "连接原服务器",
             (true, Some(_)) => "编辑存储位置",
             (false, Some(_)) => "重命名存储位置",
             (false, None) => "添加本地文件夹",
@@ -409,7 +401,6 @@ impl Desktop {
                 "与原归档不匹配。请核对地址、账号和目录，或改为新增位置，原设置未改变。"
             );
             p.policy = prev.policy.clone();
-            p.previous = prev.previous.clone();
         } else if self.settings.profiles.iter().any(|q| q.target == p.target) {
             anyhow::bail!("此位置已存在。请返回存储位置，选择对应的「编辑位置」或「设置密码」。");
         }
@@ -459,13 +450,11 @@ impl Desktop {
     pub(in crate::desktop) fn confirm_setting(&mut self, ui: &mut Ui, confirm: &Confirm) -> bool {
         let id = match confirm {
             Confirm::Forget(id) | Confirm::Remove(id) => id,
-            Confirm::Unbind(b) => &b.target,
         };
         let Ok(p) = self.settings.selected(Some(id)).cloned() else {
             return true;
         };
         let saved = self.settings.remembered.contains(id);
-        let bound = self.settings.wechat.iter().any(|b| &b.target == id);
         let (prompt, detail, accept) = match confirm {
             Confirm::Forget(_) => (
                 "忘记此位置的凭据？",
@@ -478,30 +467,19 @@ impl Desktop {
             ),
             Confirm::Remove(_) => (
                 "从 Modleaf 移除此位置？",
-                "只移除位置设置并停止它的备份计划。网盘文件、本机清单、缓存和原件都保留。重新添加相同位置后可找回清单。",
+                if self.settings.profiles.len() == 1 && self.settings.recall_enabled {
+                    "这是最后一个位置。移除后会同时关闭微信自动取回并停止备份计划。网盘文件、本机清单、缓存和原件都保留。"
+                } else {
+                    "只移除位置设置并停止它的备份计划。网盘文件、本机清单、缓存和原件都保留。重新添加相同位置后可找回清单。"
+                },
                 "移除位置",
-            ),
-            Confirm::Unbind(_) => (
-                "取消这张微信卡片的关联？",
-                "移除单独授权。文件内容不会改变。若另外启用按聊天自动匹配，指定聊天中符合条件的文件仍可取回。",
-                "取消关联",
             ),
         };
         row(ui, prompt, detail);
         ui.label(title(&p.label));
-        if let Confirm::Unbind(b) = confirm {
-            ui.label(caption(format!(
-                "{}   ·   {}   ·   {}",
-                b.chat, b.name, b.size
-            )));
-        }
-        let blocked = matches!(confirm, Confirm::Remove(_)) && (saved || bound);
+        let blocked = matches!(confirm, Confirm::Remove(_)) && saved;
         if blocked {
-            note(
-                ui,
-                true,
-                "为了保留取回入口，请先取消该位置的微信关联并忘记已保存的钥匙串凭据。",
-            );
+            note(ui, true, "请先忘记该位置已保存的钥匙串凭据。");
         }
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
@@ -535,21 +513,13 @@ impl Desktop {
                         self.report_for(&p, false, "已清除本次密码");
                         close = true;
                     }
-                    Confirm::Unbind(binding) => {
-                        s.wechat.retain(|b| b != binding);
-                        if !s.match_cards && !s.wechat.iter().any(|b| b.chat == s.chat) {
-                            s.recall_enabled = false;
-                            s.chat = s.wechat.first().map(|b| b.chat.clone()).unwrap_or_default();
-                        }
-                        if self.save(s) {
-                            self.report_for(&p, false, "已取消卡片关联，文件保持不变");
-                        }
-                        close = true;
-                    }
                     Confirm::Remove(id) => {
                         match self.state.pending(id) {
                             Ok(items) if items.is_empty() => {
                                 s.profiles.retain(|p| &p.target != id);
+                                if s.profiles.is_empty() {
+                                    s.recall_enabled = false;
+                                }
                                 if s.selected.as_ref() == Some(id) {
                                     s.selected = s.profiles.first().map(|p| p.target.clone());
                                 }

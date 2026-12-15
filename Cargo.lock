@@ -2033,6 +2033,7 @@ dependencies = [
  "libc",
  "modleaf-platform",
  "pinyin",
+ "ring",
  "ruzstd",
  "serde",
  "serde_json",
@@ -2137,6 +2138,7 @@ name = "leaf-wx-observer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "core-foundation 0.10.1",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2285,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "modleaf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2310,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "modleaf-package"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs",

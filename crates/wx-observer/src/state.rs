@@ -274,7 +274,12 @@ pub(crate) fn receive_label(text: &str) -> bool {
     lines(text).any(|line| line == "接收文件")
 }
 
-pub(crate) fn card_matches(fields: &[String], label: &Label) -> Option<bool> {
+#[cfg(test)]
+fn card_matches(fields: &[String], label: &Label) -> Option<bool> {
+    Some(card_label(fields)?.as_ref() == Some(label))
+}
+
+pub(crate) fn card_label(fields: &[String]) -> Option<Option<Label>> {
     let parsed = fields
         .iter()
         .filter_map(|field| {
@@ -295,7 +300,10 @@ pub(crate) fn card_matches(fields: &[String], label: &Label) -> Option<bool> {
         }
         previous = Some(parts);
     }
-    Some(previous == Some((label.name.as_str(), label.size.as_str())))
+    Some(previous.map(|(name, size)| Label {
+        name: name.to_owned(),
+        size: size.to_owned(),
+    }))
 }
 
 pub(crate) fn unique_card(matches: impl IntoIterator<Item = Option<bool>>) -> bool {

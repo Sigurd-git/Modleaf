@@ -16,31 +16,15 @@ pub struct Settings {
     pub roots: BTreeMap<Source, PathBuf>,
     pub disabled: BTreeSet<Source>,
     pub remembered: BTreeSet<String>,
-    pub wechat: Vec<Binding>,
+    /// One explicit opt-in covers every WeChat conversation.
+    #[serde(rename = "all_chats_recall")]
     pub recall_enabled: bool,
-    /// Explicit opt-in for automatic matches, independent of manual bindings.
-    /// An upgrade must not widen a previously enabled manual-only scope.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub match_cards: bool,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub trusted_chats: BTreeSet<String>,
-    pub chat: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Binding {
-    pub target: String,
-    pub id: String,
-    pub hash: String,
-    pub chat: String,
-    pub account: String,
-    pub name: String,
-    pub size: String,
 }
 impl Settings {
     pub fn selected(&self, id: Option<&str>) -> Result<&Profile> {
         let key = id
             .or(self.selected.as_deref())
-            .context("请先添加归档位置或导入旧清单")?;
+            .context("请先添加存储位置")?;
         self.profiles
             .iter()
             .find(|p| p.target == key || p.label == key)
@@ -86,26 +70,6 @@ impl Settings {
         for root in self.roots.values() {
             fs::absolute(root)?;
         }
-        ensure!(
-            self.trusted_chats.iter().all(|title| valid_chat(title)),
-            "请提供完整、非空的聊天标题"
-        );
-        ensure!(
-            !self.match_cards || !self.recall_enabled || !self.trusted_chats.is_empty(),
-            "自动匹配只适用于指定聊天，请先添加聊天"
-        );
-        for b in &self.wechat {
-            ensure!(
-                ids.contains(&b.target)
-                    && uuid(&b.id)
-                    && valid_sha(&b.hash)
-                    && component(&b.account)
-                    && component(&b.name)
-                    && !b.chat.trim().is_empty()
-                    && !b.size.trim().is_empty(),
-                "微信关联内容不完整"
-            );
-        }
         Ok(())
     }
     pub fn active_policy(&self, p: &Profile) -> Policy {
@@ -121,7 +85,6 @@ pub struct State {
 }
 pub struct Operation {
     _ours: File,
-    _old: Option<File>,
 }
 impl State {
     pub fn new(home: &Path, data: &Path) -> Result<Self> {
@@ -137,10 +100,6 @@ impl State {
         );
         fs::directory(&state.data, true)?;
         Ok(state)
-    }
-    pub fn legacy(&self) -> PathBuf {
-        self.home
-            .join("Library/Application Support/Harborleaf/AttachmentArchive")
     }
     pub fn settings(&self) -> Result<Settings> {
         let Some(bytes) = fs::absent(fs::small(&self.data.join("settings.json"), 8 * LIMIT))?
@@ -218,20 +177,9 @@ impl State {
         ensure!(valid_sha(target), "无效归档目标");
         Ok(self.data.join("archives").join(target))
     }
-    pub fn operation(&self, p: &Profile) -> Result<Operation> {
-        let ours = fs::lock(&self.data.join(".operation-lock"))?;
-        let previous = p
-            .previous
-            .as_ref()
-            .map(|path| fs::absent(fs::open(&path.join(".operation-lock"))))
-            .transpose()?
-            .flatten();
-        if let Some(f) = &previous {
-            f.try_lock().context("旧版正在操作这批归档，请稍后重试")?;
-        }
+    pub fn operation(&self, _profile: &Profile) -> Result<Operation> {
         Ok(Operation {
-            _ours: ours,
-            _old: previous,
+            _ours: fs::lock(&self.data.join(".operation-lock"))?,
         })
     }
     pub fn stage(&self) -> Result<tempfile::TempDir> {
@@ -396,48 +344,6 @@ impl State {
             &chrono::Utc::now().timestamp(),
             true,
         )
-    }
-}
-
-/// Each file is synced before publication. Dirty directories are synced
-/// from deepest to shallowest as one commit, before settings point to them.
-pub(crate) struct ImportBatch {
-    root: PathBuf,
-    directories: BTreeSet<PathBuf>,
-}
-impl ImportBatch {
-    pub(crate) fn new(state: &State) -> Self {
-        Self {
-            root: state.data.clone(),
-            directories: BTreeSet::new(),
-        }
-    }
-    pub(crate) fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let parent = path.parent().context("缺少导入目录")?;
-        ensure!(
-            parent.starts_with(&self.root),
-            "导入目录不在 Modleaf 数据目录下"
-        );
-        fs::directory(parent, true)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(path)?;
-        self.directories.extend(
-            parent
-                .ancestors()
-                .take_while(|p| p.starts_with(&self.root))
-                .map(Path::to_owned),
-        );
-        Ok(())
-    }
-    pub(crate) fn flush(self) -> Result<()> {
-        let mut all: Vec<_> = self.directories.into_iter().collect();
-        all.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-        for dir in all {
-            fs::Location::at(&dir.join(".flush"), false)?.sync()?;
-        }
-        Ok(())
     }
 }
 

@@ -1,8 +1,8 @@
-# Harborleaf v1 WebDAV transport
+# Modleaf WebDAV transport
 
-`Dav::connect` validates the endpoint and builds the client without sending network requests. The connection uses the operating system's trusted roots for HTTPS. Plain HTTP is limited to localhost and the private literal addresses accepted by Harborleaf v1. GET redirects must use HTTPS and omit the account credentials and cookies. PROPFIND may follow one same-origin redirect that only changes the trailing slash. Write operations never follow redirects.
+`Dav::connect` validates the endpoint and builds the client without sending network requests. The connection uses the operating system's trusted roots for HTTPS. Plain HTTP is limited to localhost and private IP literals. GET redirects must use HTTPS and omit the account credentials and cookies. PROPFIND may follow one same-origin redirect that only changes the trailing slash. Write operations never follow redirects.
 
-The archive uses the configured endpoint, remote path and folder, followed by `harborleaf-v1/`. Keep the same endpoint spelling and username to recover the old target identity. Ambiguous traversal paths are rejected. Supported keys are `records/<UUID>.json`, `records/<UUID>.codex-zstd` and `objects/<sha256>.bin`.
+The archive uses the configured endpoint, remote path and folder as the archive base. All three paths and the username determine the destination identity. Ambiguous traversal paths are rejected. Supported keys are `records/<UUID>.json`, `records/<UUID>.codex-zstd` and `objects/<sha256>.bin`.
 
 `probe` uses Depth 0 to verify the endpoint and records collections, with an eight-second budget across both checks. It returns false when the endpoint is valid and the records collection is missing. It reads collection metadata without listing files or creating directories.
 

@@ -40,24 +40,24 @@ impl Addresses {
                 "unsafe WebDAV endpoint path"
             );
         }
-        let mut legacy_authority = authority.to_string();
+        let mut address_authority = authority.to_string();
         if !authority.is_ascii() {
             let parsed = Url::parse(endpoint).map_err(|_| anyhow!("invalid WebDAV endpoint"))?;
             let port = authority.rsplit_once(':').map(|(_, value)| value);
             let host = parsed
                 .host_str()
                 .ok_or_else(|| anyhow!("invalid WebDAV endpoint"))?;
-            legacy_authority = if let Some(port) = port {
+            address_authority = if let Some(port) = port {
                 format!("{host}:{port}")
             } else {
                 host.to_string()
             };
         }
-        let mut legacy = format!(
-            "{scheme}://{legacy_authority}{}",
+        let mut address = format!(
+            "{scheme}://{address_authority}{}",
             encode_path(raw_path, true)
         );
-        let mut endpoint = Url::parse(&legacy).map_err(|_| anyhow!("invalid WebDAV endpoint"))?;
+        let mut endpoint = Url::parse(&address).map_err(|_| anyhow!("invalid WebDAV endpoint"))?;
         ensure!(
             !has_user_info(&endpoint)
                 && endpoint.host().is_some()
@@ -80,17 +80,16 @@ impl Addresses {
             components(root)?
         };
         parts.extend(components(directory)?);
-        parts.push("harborleaf-v1");
         ensure!(parts.len() <= 32, "archive directory is too deeply nested");
         let mut collections = Vec::with_capacity(parts.len());
         for part in parts {
-            if !legacy.ends_with('/') {
-                legacy.push('/');
+            if !address.ends_with('/') {
+                address.push('/');
             }
-            legacy.push_str(&encode_path(part, false));
-            legacy.push('/');
+            address.push_str(&encode_path(part, false));
+            address.push('/');
             collections.push(
-                Url::parse(&legacy).map_err(|_| anyhow!("invalid WebDAV archive directory"))?,
+                Url::parse(&address).map_err(|_| anyhow!("invalid WebDAV archive directory"))?,
             );
         }
         let base = collections
@@ -98,7 +97,7 @@ impl Addresses {
             .cloned()
             .ok_or_else(|| anyhow!("invalid WebDAV archive directory"))?;
         let mut hash = Sha256::new();
-        hash.update(legacy.as_bytes());
+        hash.update(address.as_bytes());
         hash.update([0]);
         hash.update(username.as_bytes());
         let identity = format!("{:x}", hash.finalize());
@@ -111,9 +110,7 @@ impl Addresses {
     }
 }
 
-// Foundation keeps the spelling of URL authority, previously encoded path
-// octets, and repeated path separators in URL.absoluteString. New path
-// components are encoded using Foundation's path character set.
+// Keep existing escapes in the endpoint, but treat user folder names as literal text.
 fn encode_path(path: &str, preserve_escapes: bool) -> String {
     let mut out = String::new();
     let mut bytes = path.bytes().peekable();
@@ -275,42 +272,40 @@ mod tests {
     }
 
     #[test]
-    fn foundation_identity_retains_authority_and_component_encoding() {
-        // URL.absoluteString output captured with these synthetic values
-        // from Foundation.URL.appendPathComponent(isDirectory: true).
-        for (endpoint, root, dir, username, legacy) in [
+    fn directory_identity_retains_authority_and_component_encoding() {
+        for (endpoint, root, dir, username, address) in [
             (
                 "HTTPS://ExAmPle.Test:443/dav",
                 "/root/",
                 "a b?#[]!@:$&()*+=,;~_％",
                 "USER",
-                "HTTPS://ExAmPle.Test:443/dav/root/a%20b%3F%23%5B%5D!@:$&()*+=,;~_%EF%BC%85/harborleaf-v1/",
+                "HTTPS://ExAmPle.Test:443/dav/root/a%20b%3F%23%5B%5D!@:$&()*+=,;~_%EF%BC%85/",
             ),
             (
                 "https://example.test/a//",
                 "",
                 "a%2Fb",
                 "",
-                "https://example.test/a//a%252Fb/harborleaf-v1/",
+                "https://example.test/a//a%252Fb/",
             ),
             (
                 "https://example.test/你好",
                 "/领域",
-                "Harborleaf-Archive",
+                "Modleaf-Archive",
                 "ai",
-                "https://example.test/%E4%BD%A0%E5%A5%BD/%E9%A2%86%E5%9F%9F/Harborleaf-Archive/harborleaf-v1/",
+                "https://example.test/%E4%BD%A0%E5%A5%BD/%E9%A2%86%E5%9F%9F/Modleaf-Archive/",
             ),
             (
                 "http://[::1]:8160/dav",
                 "",
-                "Harborleaf-Archive",
+                "Modleaf-Archive",
                 "",
-                "http://[::1]:8160/dav/Harborleaf-Archive/harborleaf-v1/",
+                "http://[::1]:8160/dav/Modleaf-Archive/",
             ),
         ] {
             let expected = format!(
                 "{:x}",
-                Sha256::digest(format!("{legacy}\0{username}").as_bytes())
+                Sha256::digest(format!("{address}\0{username}").as_bytes())
             );
             assert_eq!(
                 Addresses::new(endpoint, username, root, dir)
@@ -332,7 +327,7 @@ mod tests {
             "https://test.invalid/%2e%2e",
             "https://test.invalid/dav%2Fprivate",
         ] {
-            assert!(Addresses::new(endpoint, "", "", "Harborleaf-Archive").is_err());
+            assert!(Addresses::new(endpoint, "", "", "Modleaf-Archive").is_err());
         }
         for key in [
             "records/../secrets.json",

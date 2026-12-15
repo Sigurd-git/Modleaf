@@ -29,7 +29,6 @@ use std::{
 };
 use tools::Workshop;
 use ui::*;
-use wechat::Pairing;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,8 +67,7 @@ enum Dialog {
         external: Option<PathBuf>,
         agree: bool,
     },
-    Binding(Pairing),
-    Preview(Preview),
+    Preview(Box<Preview>),
     Close,
     Location,
     Secret,
@@ -113,7 +111,6 @@ struct Desktop {
     watch_notice: String,
     cards: Option<WeChatIndex>,
     cards_dirty: bool,
-    card_scope: String,
     transient: BTreeMap<String, Zeroizing<String>>,
     attempt_cache: Option<(String, Option<i64>)>,
     housekeeping: Option<Instant>,
@@ -186,7 +183,6 @@ impl Desktop {
             watch_notice: String::new(),
             cards: None,
             cards_dirty: false,
-            card_scope: String::new(),
             transient: BTreeMap::new(),
             attempt_cache: None,
             housekeeping: None,
@@ -356,6 +352,7 @@ impl Desktop {
         self.transient
             .retain(|key, _| cfg.profiles.iter().any(|p| p.target == *key));
         if self.settings.profiles != cfg.profiles
+            || self.settings.selected != cfg.selected
             || self.settings.roots != cfg.roots
             || self.settings.disabled.contains(&Source::Wechat)
                 != cfg.disabled.contains(&Source::Wechat)
@@ -363,7 +360,6 @@ impl Desktop {
             self.cards_dirty = true;
             self.cards = None;
         }
-        self.card_scope.clear();
         self.settings = cfg;
         self.dirty = true;
         self.restart_watch();
@@ -702,10 +698,7 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(Duration::from_millis(90));
         }
         if let Some(mut dialog) = self.dialog.take() {
-            let guarded = matches!(
-                dialog,
-                Dialog::Binding(_) | Dialog::Secret | Dialog::Location
-            );
+            let guarded = matches!(dialog, Dialog::Secret | Dialog::Location);
             let id = egui::Id::new(("review", std::mem::discriminant(&dialog)));
             let res = egui::Modal::new(id)
                 .area(
@@ -746,7 +739,6 @@ impl eframe::App for Desktop {
                                 external,
                                 agree,
                             } => self.confirm_release(ui, items, external, agree),
-                            Dialog::Binding(b) => self.pair(ui, b),
                             Dialog::Preview(p) => self.preview(ui, p),
                             Dialog::Close => {
                                 row(

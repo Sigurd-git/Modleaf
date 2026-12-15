@@ -33,7 +33,7 @@ jobs:
       - name: Run tests with local fixtures
         run: |
           cargo test --locked --workspace --all-features
-          cargo test --locked -p leaf-archive --test import -- --ignored import_2640_records_in_one_batch
+          cargo test --locked -p leaf-archive --test inventory -- --ignored reads_2640_records_offline
       - name: Build, verify and zip
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"

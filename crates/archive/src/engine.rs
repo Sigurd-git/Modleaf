@@ -190,7 +190,7 @@ impl Archive<'_> {
             policy.sources.retain(|k| *k == src);
         }
         ensure!(
-            !policy.sources.is_empty() && self.profile.backend.writable(),
+            !policy.sources.is_empty(),
             "请先配置可写的归档位置，并选择要备份的应用"
         );
         if only.is_none() {
@@ -269,32 +269,7 @@ impl Archive<'_> {
                 && (r.stamp == c.stamp || self.state.observation(r).ok().flatten() == Some(c.stamp))
         }) && self.remote.contains(&r.object(), r.bytes)?
         {
-            // Upgrade a pre-index backup using only the exact local bytes.
-            // A timestamp or remote metadata alone cannot establish provenance.
-            if r.source == Source::Wechat
-                && r.media() == Media::Document
-                && !s.roots.contains_key(&Source::Wechat)
-                && !self.state.card_verified(r)?
-            {
-                let hash = fs::copy_hash(&paths[0], &c.stamp, &mut io::sink(), |done| {
-                    self.task.update(
-                        "核对本机微信文档",
-                        c.name(),
-                        index,
-                        count,
-                        done,
-                        c.stamp.size,
-                    )
-                })?;
-                ensure!(unchanged(&paths, &c.stamp), "原件在核验时已变化");
-                if hash == r.sha256 {
-                    self.state.remember_card(s, r)?;
-                    return Ok(BackupStatus::Unchanged);
-                }
-                // The matching stamp was misleading. Back up the actual version.
-            } else {
-                return Ok(BackupStatus::Unchanged);
-            }
+            return Ok(BackupStatus::Unchanged);
         }
         let stage = self.state.stage()?;
         let mut payload = NamedTempFile::new_in(stage.path())?;
@@ -318,7 +293,6 @@ impl Archive<'_> {
                 self.receive(&row, &mut io::sink())?;
                 ensure!(unchanged(&paths, &c.stamp), "原件在核验时已变化");
                 self.state.observe(&row, c.stamp)?;
-                self.state.remember_card(s, &row)?;
                 return Ok(BackupStatus::Verified);
             }
         }
@@ -346,7 +320,9 @@ impl Archive<'_> {
         if c.stamp != row.stamp {
             self.state.observe(&row, c.stamp)?;
         }
-        self.state.remember_card(s, &row)?;
+        if !matches.iter().any(|r| r.id == row.id) {
+            self.state.remember_original(s, &row)?;
+        }
         Ok(BackupStatus::Uploaded)
     }
     pub(crate) fn publish(&mut self, row: &Record, dir: &Path) -> Result<()> {

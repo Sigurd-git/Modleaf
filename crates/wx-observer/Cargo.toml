@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

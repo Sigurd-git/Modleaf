@@ -12,7 +12,7 @@ impl Server {
             "test",
             "fixture",
             "/shared/",
-            "Harborleaf-Archive",
+            "Modleaf-Archive",
         )
         .unwrap()
     }
@@ -183,7 +183,7 @@ fn probe_reports_tcp_refusal_without_echoing_connection_details() {
 }
 
 #[test]
-fn archive_round_trip_matches_the_legacy_layout() {
+fn archive_round_trip_matches_the_configured_directory() {
     let server = Server::new();
     let mut dav = server.client();
     assert!(
@@ -311,7 +311,7 @@ fn authenticates_and_rejects_insecure_redirect_without_following_it() {
         "test",
         "never-log-this-synthetic-password",
         "/shared",
-        "Harborleaf-Archive",
+        "Modleaf-Archive",
     )
     .unwrap();
     let error = format!("{:#}", bad.prepare().unwrap_err());

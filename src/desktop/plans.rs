@@ -40,14 +40,6 @@ impl Desktop {
             return;
         }
         let p = self.selected().unwrap().clone();
-        let writable = p.backend.writable();
-        if !writable {
-            note(
-                ui,
-                true,
-                "当前位置仅供浏览或取回。可以先扫描本机，备份前请在「存储位置」中设置可写连接。",
-            );
-        }
         let old = self.policy.clone();
         let idle = !self.busy();
         let other = self
@@ -207,10 +199,9 @@ impl Desktop {
                     self.policy.scheduled,
                 );
                 right(ui, |ui| {
-                    let allow = writable || self.policy.scheduled;
                     switch(
                         ui,
-                        allow,
+                        idle,
                         &mut self.policy.scheduled,
                         "Modleaf 运行时自动备份",
                     );
@@ -255,7 +246,7 @@ impl Desktop {
         let issue = scope_issue(&self.policy, &self.settings);
         let valid = self.policy.validate().is_ok()
             && !conflict
-            && (!self.policy.scheduled || (issue.is_none() && writable));
+            && (!self.policy.scheduled || issue.is_none());
         let can_run = idle && issue.is_none() && !conflict;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -302,7 +293,7 @@ impl Desktop {
                 self.library.scan = None;
             }
             if ui
-                .add_enabled(!changed && can_run && writable, primary("备份一次"))
+                .add_enabled(!changed && can_run, primary("备份一次"))
                 .on_hover_text("按最新保存的条件重新扫描并备份，原件不变")
                 .clicked()
             {

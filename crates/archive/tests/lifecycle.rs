@@ -145,31 +145,23 @@ fn refuse_links_and_cancellation() -> Result<()> {
     Ok(())
 }
 #[test]
-fn fixture_import_has_no_side_effects_and_pauses_scheduling() -> Result<()> {
+fn sync_preserves_local_settings_and_does_not_grant_recall() -> Result<()> {
     let Lab { tmp, state, p, .. } = setup()?;
     let task = Task::default();
-    let mut a = state.connect(&p, "", &task)?;
-    a.backup(None)?;
-    let row = state.rows(&p.target)?.remove(0);
-    let base = tmp.path().canonicalize()?.join("old-layout");
-    let dir = base.join(new_id());
-    fs::create_dir_all(dir.join("records"))?;
-    let bytes = serde_json::to_vec(&row)?;
-    fs::write(dir.join(row.manifest()), &bytes)?;
-    let mut policy = p.policy.clone();
-    policy.scheduled = true;
-    files::json(&dir.join("policy.json"), &policy, false)?;
-    assert_eq!(audit(&base)?.valid, 1);
+    state.connect(&p, "", &task)?.backup(None)?;
+    let rows = state.rows(&p.target)?;
+    assert_eq!(rows.len(), 1);
     let second = State::new(&state.home, &tmp.path().canonicalize()?.join("new-data"))?;
-    assert_eq!(second.import(&base, None)?.inserted, 1);
-    assert_eq!(second.import(&base, None)?.existing, 1);
-    assert!(!second.settings()?.profiles[0].policy.scheduled);
-    assert_eq!(fs::read(dir.join(row.manifest()))?, bytes);
-    assert_eq!(
-        fs::read(second.root(&row.target)?.join(row.manifest()))?,
-        bytes
-    );
-    assert!(serde_json::from_slice::<Policy>(&fs::read(dir.join("policy.json"))?)?.scheduled);
+    let mut settings = Settings::default();
+    settings.upsert(p.clone())?;
+    second.save(&settings)?;
+    let mut copy = second.connect(&p, "", &task)?;
+    assert_eq!(copy.sync()?.added, 1);
+    assert_eq!(copy.sync()?.added, 0);
+    assert_eq!(second.rows(&p.target)?, rows);
+    assert_eq!(second.settings()?, settings);
+    assert!(!settings.recall_enabled);
+    assert_eq!(second.wechat_index(&task)?.verified, 0);
     Ok(())
 }
 #[test]

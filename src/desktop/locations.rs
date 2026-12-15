@@ -54,7 +54,6 @@ impl Check {
 pub(super) enum Confirm {
     Forget(String),
     Remove(String),
-    Unbind(Binding),
 }
 #[derive(PartialEq, Eq, Clone, Copy, Default)]
 enum FormPage {
@@ -70,15 +69,11 @@ pub(super) struct ConnectionForm {
     directory: String,
     expected: Option<String>,
     secret: Zeroizing<String>,
-    legacy: Option<PathBuf>,
-    recently_imported: BTreeSet<String>,
-    mount: Option<PathBuf>,
     folder: Option<PathBuf>,
     password_target: Option<String>,
     external: Option<PathBuf>,
     check: Option<Check>,
     pub problem: Option<String>,
-    pub show_import: bool,
     focus: bool,
 }
 impl ConnectionForm {
@@ -91,82 +86,13 @@ impl ConnectionForm {
     }
 }
 impl Desktop {
-    pub(super) fn import_old(&mut self, root: PathBuf, mount: Option<PathBuf>) {
-        if self.busy() {
-            return;
-        }
-        self.start(
-            "导入 Harborleaf 清单，旧目录保持原样",
-            false,
-            move |state, _, _| Ok(Outcome::Imported(state.import(&root, mount.as_deref())?)),
-        );
-    }
-
-    pub(super) fn finish_import(&mut self, report: MigrationReport) {
-        let previous: BTreeMap<_, _> = self
-            .settings
-            .profiles
-            .iter()
-            .map(|p| (p.target.clone(), p.backend.clone()))
-            .collect();
-        if !self.reload() {
-            return;
-        }
-        // An import can also reconnect a previously detached catalog. Never switch
-        // the default destination or show a different catalog just because it was open.
-        self.storage.recently_imported = self
-            .settings
-            .profiles
-            .iter()
-            .filter(|p| p.previous.is_some() && previous.get(&p.target) != Some(&p.backend))
-            .map(|p| p.target.clone())
-            .collect();
-        if self.page == Page::Locations && self.dialog.is_none() && report.profiles > 0 {
-            self.storage.show_import = false;
-            if self.settings.profiles.len() == 1 {
-                self.navigate(Page::Library);
-            } else {
-                self.top_next = true;
-            }
-        }
-        let mut text = format!(
-            "新导入 {} 条，已有 {} 条。",
-            report.inserted, report.existing
-        );
-        if report.paused > 0 {
-            text.push_str(&format!("导入的 {} 份计划已暂停。", report.paused));
-        }
-        if report.invalid > 0 {
-            text.push_str(&format!("跳过 {} 项异常记录。", report.invalid));
-        }
-        if report.conflicts > 0 {
-            text.push_str(&format!("保留 {} 条冲突记录的本机版本。", report.conflicts));
-        }
-        if report.wechat_conflicts > 0 {
-            text.push_str(&format!(
-                "有 {} 个微信目标冲突，请检查备份计划。",
-                report.wechat_conflicts
-            ));
-        }
-        if report.pending > 0 {
-            text.push_str(&format!(
-                "有 {} 项待恢复，请查看归档文件里的安全恢复。",
-                report.pending
-            ));
-        }
-        self.report(
-            report.pending + report.invalid + report.conflicts + report.wechat_conflicts > 0,
-            text,
-        );
-    }
-
     pub(super) fn choose_location(&mut self, ui: &mut Ui) -> bool {
         let Some(p) = self.selected().cloned() else {
             full(ui, |ui| {
                 row(
                     ui,
                     "先选一个存储位置",
-                    "可以使用本地文件夹、连接网盘，或导入 Harborleaf 清单。以后能在这里切换。",
+                    "选择本地文件夹或连接网盘。可以随时切换。",
                 );
                 if ui.add(primary("设置存储位置")).clicked() {
                     self.navigate(Page::Locations);
@@ -188,7 +114,7 @@ impl Desktop {
                         }
                     });
             });
-            pill(ui, p.backend.label(), p.backend.writable());
+            pill(ui, p.backend.label(), true);
             if p.backend.direct() {
                 let (state, on) = self.credential_state(&p);
                 if ui
@@ -210,11 +136,10 @@ impl Desktop {
             if ui.button("管理位置").clicked() {
                 self.navigate(Page::Locations);
             }
-            if !matches!(p.backend, Backend::Detached)
-                && ui
-                    .add_enabled(!self.busy(), egui::Button::new("测试连接"))
-                    .on_hover_text("只测试目录，不上传或下载文件")
-                    .clicked()
+            if ui
+                .add_enabled(!self.busy(), egui::Button::new("测试连接"))
+                .on_hover_text("只测试目录，不上传或下载文件")
+                .clicked()
             {
                 self.probe_saved(&p);
             }
@@ -232,7 +157,6 @@ impl Desktop {
         if self.save(s) {
             self.storage.clear_private();
             self.storage.external = None;
-            self.storage.recently_imported.remove(id);
             let Some(profile) = self.selected().cloned() else {
                 return;
             };
@@ -328,12 +252,7 @@ impl Desktop {
         ));
         ui.add_space(5.);
         let mut targets = self.settings.profiles.clone();
-        targets.sort_by_key(|p| {
-            (
-                !self.storage.recently_imported.contains(&p.target),
-                self.settings.selected.as_ref() != Some(&p.target),
-            )
-        });
+        targets.sort_by_key(|p| self.settings.selected.as_ref() != Some(&p.target));
         if targets.is_empty() {
             full(ui, |ui| {
                 row(
@@ -350,19 +269,6 @@ impl Desktop {
             ui.push_id(&p.target, |ui| self.location(ui, &p));
         }
         ui.add_space(5.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(title("迁移与恢复"));
-            if segment(ui, self.storage.show_import, "导入 Harborleaf").clicked() {
-                self.storage.show_import = !self.storage.show_import;
-            }
-        });
-        if self.storage.show_import {
-            self.import_form(ui);
-        } else {
-            ui.label(caption(
-                "仅复制本机清单和筛选设置。旧库保持原样，导入的自动计划保持关闭。",
-            ));
-        }
         if let Some(p) = self.selected().cloned() {
             ui.push_id(&p.target, |ui| {
                 ui.collapsing("从外接盘恢复 WhatsApp 副本", |ui| {
@@ -398,13 +304,8 @@ impl Desktop {
         let active = self.settings.selected.as_ref() == Some(&p.target);
         let idle = !self.busy();
         let remote = p.backend.direct();
-        let only_index = matches!(p.backend, Backend::Detached);
-        let imported = !active && self.storage.recently_imported.contains(&p.target);
         full(ui, |ui| {
             ui.horizontal(|ui| {
-                if imported {
-                    badge(ui, "刚导入", LEAF, MINT);
-                }
                 left_label(ui, ui.available_width() - 302., 31., title(&p.label))
                     .on_hover_text(&p.label);
                 right(ui, |ui| {
@@ -423,7 +324,7 @@ impl Desktop {
                 });
             });
             match &p.backend {
-                Backend::Folder { vault } | Backend::Mounted { vault, .. } => {
+                Backend::Folder { vault } => {
                     ui.add(
                         Label::new(caption(vault.display().to_string()))
                             .wrap()
@@ -465,11 +366,6 @@ impl Desktop {
                         }
                     });
                 }
-                Backend::Detached => {
-                    ui.label(caption(
-                        "仅可在本机搜索清单。连接原服务器后即可备份和取回。",
-                    ));
-                }
             }
             if let Some(check) = self.connections.get(&p.target).cloned() {
                 check.show(ui);
@@ -484,14 +380,7 @@ impl Desktop {
             ui.horizontal_wrapped(|ui| {
                 if !active
                     && ui
-                        .add_enabled(
-                            idle,
-                            if imported {
-                                primary("切换并查看归档")
-                            } else {
-                                egui::Button::new("切换并查看归档")
-                            },
-                        )
+                        .add_enabled(idle, egui::Button::new("切换并查看归档"))
                         .clicked()
                 {
                     self.select_target(&p.target);
@@ -499,53 +388,37 @@ impl Desktop {
                         self.navigate(Page::Library);
                     }
                 }
-                if !only_index
-                    && ui
-                        .add_enabled(
-                            idle,
-                            primary(if self.connections.contains_key(&p.target) {
-                                "重新测试"
-                            } else {
-                                "测试连接"
-                            }),
-                        )
-                        .clicked()
+                if ui
+                    .add_enabled(
+                        idle,
+                        primary(if self.connections.contains_key(&p.target) {
+                            "重新测试"
+                        } else {
+                            "测试连接"
+                        }),
+                    )
+                    .clicked()
                 {
                     self.probe_saved(p);
-                }
-                if !p.backend.writable()
-                    && ui
-                        .add_enabled(
-                            idle,
-                            if imported {
-                                egui::Button::new("连接原服务器…")
-                            } else {
-                                primary("连接原服务器…")
-                            },
-                        )
-                        .clicked()
-                {
-                    self.edit_location(p);
                 }
                 if active {
                     if ui.button("查看归档").clicked() {
                         self.navigate(Page::Library);
                     }
-                    if p.backend.writable() && ui.button("备份计划").clicked() {
+                    if ui.button("备份计划").clicked() {
                         self.navigate(Page::Plans);
                     }
                 }
-                if p.backend.writable()
-                    && ui
-                        .add_enabled(
-                            idle,
-                            egui::Button::new(if remote {
-                                "编辑位置…"
-                            } else {
-                                "重命名…"
-                            }),
-                        )
-                        .clicked()
+                if ui
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(if remote {
+                            "编辑位置…"
+                        } else {
+                            "重命名…"
+                        }),
+                    )
+                    .clicked()
                 {
                     self.edit_location(p);
                 }
@@ -557,59 +430,5 @@ impl Desktop {
                 }
             });
         });
-    }
-    fn import_form(&mut self, ui: &mut Ui) {
-        let folder = self
-            .storage
-            .legacy
-            .clone()
-            .unwrap_or_else(|| self.state.legacy());
-        full(ui, |ui| {
-            row(
-                ui,
-                "沿用现有归档",
-                "复制清单、恢复记录和筛选条件。旧目录及密码保持原样，导入的定时计划默认暂停。",
-            );
-            ui.label(caption(folder.display().to_string()));
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!self.busy(), primary("导入清单")).clicked() {
-                    self.import_old(folder.clone(), self.storage.mount.clone());
-                }
-                if ui
-                    .add_enabled(!self.busy(), egui::Button::new("只检查"))
-                    .clicked()
-                {
-                    let dir = folder.clone();
-                    self.start("只读检查旧清单", false, move |_, _, _| {
-                        let r = audit(&dir)?;
-                        Ok(Outcome::Message(format!(
-                            "有效清单 {} 份，异常 {} 份，去重后 {} 个对象，待恢复 {} 项",
-                            r.valid, r.invalid, r.unique_objects, r.pending
-                        )))
-                    });
-                }
-                if ui.button("选择旧目录…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new()
-                        .set_title("选择 AttachmentArchive 目录")
-                        .pick_folder()
-                {
-                    self.storage.legacy = Some(dir);
-                }
-                if self.storage.legacy.is_some() && ui.button("使用默认路径").clicked() {
-                    self.storage.legacy = None;
-                }
-            });
-            ui.collapsing("手动指定旧版挂载点", |ui| {
-                ui.label(caption(
-                    "默认按 Harborleaf 连接查找。挂载点仅供读取已归档的内容。",
-                ));
-                browse(ui, "挂载位置", &mut self.storage.mount, false);
-            });
-        });
-        note(
-            ui,
-            false,
-            "网盘上已归档的文件无需重新上传。旧版 Harborleaf 若仍在运行，请在这里开启新计划前先停用旧计划。",
-        );
     }
 }

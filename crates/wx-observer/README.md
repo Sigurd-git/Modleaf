@@ -10,13 +10,12 @@ the normal WeChat controls available.
 
 1. On the macOS UI thread, use `trusted()` to check the existing Accessibility
    grant. Only call `request_permission()` in response to an explicit user
-   action. Create `Observer::for_chats(&titles)` with the user's explicit
-   allowlist of exact titles, or `Observer::for_chat(exact_title)` for
-   single-chat mode. The desktop host starts with an empty list and observation
-   off. Changing the scope invalidates any outstanding hit.
+   action. Create `Observer::new()` only after the user enables observation.
+   This single opt-in covers every foreground main conversation. Destroy the
+   observer on opt-out. Do not persist any pending hit.
 2. While the feature is enabled, call `poll()` every 180–250 ms. Keep the
    `Observer` and each `Hit` on that thread. A hit carries the exact displayed
-   filename and size, the bound title, and the native window number. Copy
+   filename, displayed size, minute, chat title and native window number. Copy
    only the needed fields into an off-thread job. Call `suspend()` to detach
    the tap during unrelated work or modal dialogs. A missing hit leaves the
    interface unchanged. The first encounter with an unsupported running
@@ -46,13 +45,20 @@ the normal WeChat controls available.
   record a CG window birth while the same process is still foreground. It
   cannot renew the chat baseline or trigger a request. A second incomplete
   sample, missing source or foreground change invalidates the transition.
-- Detection reads file card labels only after a new receive panel is
-  identified. It restricts card checks to the prior main conversation's
-  message area and requires exactly one visible match for the filename and
-  displayed size. A missed or unknown transition leaves the original prompt
-  intact. The receive checks reacquire both the title and message list from
-  the live main window, since another chat may reuse that window.
-- After recognizing an allowed foreground chat, the observer attaches a
+- With the feature enabled, `visible_cards()` reads the visible message list.
+  It checks the live header and list before and after the read. Only a visible
+  file card immediately below a timestamp separator can be enrolled. The host
+  requires two equal samples and checks a local original before recording a
+  keyed digest. Accessibility labels can contain text. The host discards
+  unrelated labels and does not store chat text or upload the chat title.
+- A local Quick Look transition can supply the on-disk name through
+  `take_preview()`. This requires a fresh WeChat click on the exact visible
+  card. It creates no download request and leaves the preview untouched.
+- A receive panel requires a single visible matching card. Detection reacquires
+  the original controls, filename, size and time. It ignores stale panels,
+  replaced controls, other conversations and ambiguous timestamps. Missing
+  evidence leaves the WeChat prompt intact.
+- After recognizing a foreground chat, the observer attaches a
   passive left-button-down tap scoped to that signed WeChat process. Only the
   most recent point and timestamp are used, in memory, for up to a second.
   The click must precede the new window and land inside the visible bounds of

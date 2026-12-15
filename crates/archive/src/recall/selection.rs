@@ -1,18 +1,16 @@
-use super::index::{Cards, display_labels};
+use super::index::Cards;
 use super::*;
 
-/// Single-use result of an offline lookup. An inferred card never becomes a
-/// permanent binding. Even a repeat of the same visible label needs a new hit.
-#[derive(Debug)]
+/// One lookup is valid only for the exact settings, local origin and version.
+/// Keep personal card fields out of logs.
 pub struct CardChoice {
-    binding: Binding,
+    card: Card,
     row: Record,
     snapshot: Settings,
-    inferred: bool,
 }
 impl CardChoice {
     pub fn target(&self) -> &str {
-        &self.binding.target
+        &self.row.target
     }
     pub fn row(&self) -> &Record {
         &self.row
@@ -20,77 +18,42 @@ impl CardChoice {
 }
 
 impl Settings {
-    pub fn watches_chat(&self, chat: &str) -> bool {
+    pub fn captures_cards(&self) -> bool {
         self.recall_enabled
+            && !self.profiles.is_empty()
             && !self.disabled.contains(&Source::Wechat)
             && !self.roots.contains_key(&Source::Wechat)
-            && valid_chat(chat)
-            && if self.match_cards {
-                self.trusted_chats.contains(chat)
-            } else {
-                self.chat == chat
-            }
-    }
-
-    fn allows_inference(&self, b: &Binding) -> bool {
-        self.match_cards
-            && self.watches_chat(&b.chat)
-            && !self.wechat.iter().any(|m| {
-                m != b
-                    && ((b.target == m.target && b.id == m.id)
-                        || m.matches(&b.chat, &b.name, &b.size))
-            })
     }
 }
 
 impl State {
-    pub fn match_card(
-        &self,
-        s: &Settings,
-        chat: &str,
-        name: &str,
-        size: &str,
-        task: &Task,
-    ) -> Result<CardChoice> {
+    pub fn match_card(&self, s: &Settings, card: &Card, task: &Task) -> Result<CardChoice> {
         task.check()?;
         ensure!(
-            s.watches_chat(chat) && *s == self.settings()?,
-            "当前聊天未启用取回或设置已变化"
+            s.captures_cards() && *s == self.settings()? && valid_chat(&card.chat),
+            "微信取回已关闭或当前来源不可用"
         );
-        let pinned = s.binding(chat, name, size);
-        ensure!(
-            pinned.is_some() || s.match_cards,
-            "该卡片没有明确关联，未请求下载"
-        );
-        ensure!(can_open(name), "此类文件请在归档文件中手动取回");
+        ensure!(can_open(&card.name), "此类文件请在归档文件中手动取回");
         let catalog = Cards::load(self, s, task)?;
-        let r = catalog.unique(name, size)?;
-        let b = Binding::for_record(r, chat, name, size)?;
-        if let Some(pin) = pinned {
-            ensure!(pin == &b, "原卡片关联已发生变化，请先重新核对");
-        } else {
-            ensure!(s.allows_inference(&b), "已有其他聊天或卡片关联，已停止匹配");
-            ensure!(
-                display_labels(r.bytes).iter().any(|label| size == label
-                    || (!label.ends_with('B') && size.strip_suffix('B') == Some(label.as_str()))),
-                "卡片大小格式无法核对，请手动取回"
-            );
-            ensure!(
-                catalog.unique_display(r),
-                "相近大小或重名副本无法区分，请手动取回"
-            );
-            ensure!(self.card_verified(r)?, "找不到本机备份依据，未请求下载");
-        }
+        let r = catalog.unique(&card.name, &card.size)?;
         ensure!(
-            !matches!(s.selected(Some(&b.target))?.backend, Backend::Detached),
-            "匹配的存储位置尚未连接，请先检查存储位置"
+            r.source == Source::Wechat
+                && r.media() == Media::Document
+                && r.paths.len() == 1
+                && r.migration.is_none()
+                && card.fits_file(r.name(), r.bytes),
+            "未找到可自动取回的微信原件"
         );
-        self.check_card(s, &b, r, task)?;
+        ensure!(
+            catalog.unique_display(r),
+            "相近大小或重名副本无法区分，请手动取回"
+        );
+        s.selected(Some(&r.target))?;
+        self.check_card(s, card, r, task)?;
         Ok(CardChoice {
-            binding: b,
+            card: card.clone(),
             row: r.clone(),
             snapshot: s.clone(),
-            inferred: pinned.is_none(),
         })
     }
 
@@ -105,17 +68,15 @@ impl State {
     ) -> Result<RestoredCard> {
         task.check()?;
         let s = &choice.snapshot;
-        let b = &choice.binding;
-        let profile = s.selected(Some(&b.target))?;
+        let row = &choice.row;
+        let profile = s.selected(Some(&row.target))?;
         let _guard = self.operation(profile)?;
-        // A manifest round trip can outlast a concurrent import in another
+        // A manifest round trip can outlast a concurrent update in another
         // profile. Repeat the whole collision check before requesting bytes.
         let mut authorize = || -> Result<()> {
-            let checked = self.match_card(s, &b.chat, &b.name, &b.size, task)?;
+            let checked = self.match_card(s, &choice.card, task)?;
             ensure!(
-                checked.row == choice.row
-                    && checked.binding == *b
-                    && checked.inferred == choice.inferred,
+                checked.row == *row && checked.card == choice.card,
                 "匹配结果发生变化，未下载文件"
             );
             ensure!(
@@ -125,8 +86,8 @@ impl State {
             task.check()?;
             ensure!(
                 *s == self.settings()?
-                    && self.record(&b.target, &b.id)? == choice.row
-                    && (!choice.inferred || self.card_verified(&choice.row)?),
+                    && self.record(&row.target, &row.id)? == *row
+                    && self.origin(row, Some(&choice.card))?.is_some(),
                 "设置或归档已变化，未下载文件"
             );
             Ok(())
@@ -173,25 +134,15 @@ impl RestoredCard {
     /// before dismissing the receive window and once more before opening.
     pub fn checked_path(&self, state: &State) -> Result<&Path> {
         let s = state.settings()?;
-        let b = &self.choice.binding;
+        let card = &self.choice.card;
         let r = &self.choice.row;
         ensure!(
-            s == self.choice.snapshot && s.watches_chat(&b.chat),
+            s == self.choice.snapshot && s.captures_cards(),
             "取回设置已变化，未自动打开"
         );
-        if self.choice.inferred {
-            ensure!(
-                s.allows_inference(b) && state.card_verified(r)?,
-                "授权或匹配依据已变化，未自动打开"
-            );
-        } else {
-            ensure!(
-                s.binding(&b.chat, &b.name, &b.size) == Some(b),
-                "原关联已变化，未自动打开"
-            );
-        }
         ensure!(
-            state.record(&b.target, &b.id)? == *r
+            state.origin(r, Some(card))?.is_some()
+                && state.record(&r.target, &r.id)? == *r
                 && state.paths(&s, r)?.first() == Some(&self.path)
                 && can_open(r.name())
                 && self.stamp.links == 1

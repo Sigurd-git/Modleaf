@@ -6,10 +6,15 @@ use std::collections::HashMap;
 
 pub(super) struct LocalFiles {
     account: String,
-    sizes: HashMap<String, Vec<Option<u64>>>,
+    entries: HashMap<String, Vec<LocalEntry>>,
 }
 
-fn account_folder(root: &Path) -> Result<(String, PathBuf)> {
+struct LocalEntry {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
+pub(super) fn account_folder(root: &Path) -> Result<(String, PathBuf)> {
     let mut found = None;
     for account in fs::list(root)? {
         let name = fs::filename(&account)?;
@@ -41,7 +46,7 @@ pub(super) fn aliases(name: &str) -> impl Iterator<Item = String> {
 impl LocalFiles {
     pub(super) fn load(root: &Path, relevant: impl Fn(&str) -> bool, task: &Task) -> Result<Self> {
         let (account, folder) = account_folder(root)?;
-        let mut sizes = HashMap::<String, Vec<Option<u64>>>::new();
+        let mut entries = HashMap::<String, Vec<LocalEntry>>::new();
         for month in fs::list(&folder)? {
             task.check()?;
             if !component(fs::filename(&month)?) {
@@ -56,12 +61,28 @@ impl LocalFiles {
                 task.check()?;
                 let mut stamp = None;
                 for alias in aliases(fs::filename(&file)?).filter(|a| relevant(a)) {
-                    let size = stamp.get_or_insert_with(|| fs::stamp(&file).ok().map(|s| s.size));
-                    sizes.entry(alias).or_default().push(*size);
+                    let saved = *stamp.get_or_insert_with(|| fs::stamp(&file).ok());
+                    entries.entry(alias).or_default().push(LocalEntry {
+                        path: file.clone(),
+                        stamp: saved,
+                    });
                 }
             }
         }
-        Ok(Self { account, sizes })
+        Ok(Self { account, entries })
+    }
+
+    /// Include all months and normalized numeric suffixes. An unreadable
+    /// candidate cannot be treated as evidence that the other file is unique.
+    pub(super) fn only_original(&self, c: &Card) -> Option<(&Path, &Stamp)> {
+        let mut found = None;
+        for entry in self.entries.get(&normalize(&c.name))? {
+            let stamp = entry.stamp.as_ref()?;
+            if fits(stamp.size, &c.size) && found.replace((entry.path.as_path(), stamp)).is_some() {
+                return None;
+            }
+        }
+        found
     }
 
     pub(super) fn collision(&self, r: &Record, exact: Option<&str>) -> Result<bool> {
@@ -74,8 +95,11 @@ impl LocalFiles {
             labels.push(size.to_owned());
         }
         for alias in aliases(r.name()) {
-            for bytes in self.sizes.get(&alias).into_iter().flatten() {
-                let bytes = bytes.context("无法检查本机同名附件，请手动取回")?;
+            for entry in self.entries.get(&alias).into_iter().flatten() {
+                let bytes = entry
+                    .stamp
+                    .context("无法检查本机同名附件，请手动取回")?
+                    .size;
                 if labels.iter().any(|label| fits(bytes, label)) {
                     return Ok(true);
                 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Direct access to the Harborleaf v1 archive slot format over FTP, FTPS, and SFTP.
+//! Direct access to the Modleaf archive slot format over FTP, FTPS, and SFTP.
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -150,7 +150,7 @@ impl Endpoint {
             return Err(Error::InvalidConfig);
         }
         if scheme == Scheme::Ftp {
-            // Require the literal address to comply with the legacy clear-text policy.
+            // Require the literal address to comply with the clear-text policy.
             // The resolved/connected address is checked independently below.
             let raw_host = authority
                 .trim_end_matches('/')
@@ -367,7 +367,7 @@ impl Transfer {
             monitor: Default::default(),
             root,
             base: format!(
-                "{}/harborleaf-transfer-v1/{}",
+                "{}/modleaf-transfer-v1/{}",
                 config.directory, config.identity
             ),
             identity: config.identity,
@@ -838,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_legacy_slots_without_accepting_traversal() {
+    fn maps_slots_without_accepting_traversal() {
         let id = "8CD5B120-11EC-4373-AC89-0123456789AB";
         let hash = "1234".repeat(16);
         let object = format!("objects/{hash}.bin");

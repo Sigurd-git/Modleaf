@@ -11,7 +11,7 @@ use std::{
 };
 use url::Url;
 
-pub(super) const ROOT: &str = "/dav/shared/Harborleaf-Archive/harborleaf-v1";
+pub(super) const ROOT: &str = "/dav/shared/Modleaf-Archive";
 pub(super) const RECORD: &str = "records/12345678-1234-4234-8234-1234567890AB.json";
 
 const AUTH: &str = "Basic dGVzdDpmaXh0dXJl";
@@ -160,7 +160,10 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>) {
                     &format!("/other/records/{}", RECORD.trim_start_matches("records/")),
                     false,
                 ));
-                xml.push_str(&row("https://foreign.invalid/dav/shared/Harborleaf-Archive/harborleaf-v1/records/BAD.json", false));
+                xml.push_str(&row(
+                    "https://foreign.invalid/dav/shared/Modleaf-Archive/records/BAD.json",
+                    false,
+                ));
             }
             xml.push_str("</D:multistatus>");
             response(&mut stream, "207 Multi-Status", xml.as_bytes(), None, false);

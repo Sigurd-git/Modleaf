@@ -1,5 +1,7 @@
 //! Synthetic filesystem and local TCP, exercising both sides of the DAV transport.
-//! Only app liveness is stubbed. The isolated home is never opened in WeChat.
+//! The isolated home is never opened in WeChat. We supply synthetic
+//! foreground labels and metadata for files created by the test.
+#![cfg(target_os = "macos")]
 use crate::*;
 use anyhow::Result;
 use std::fs;
@@ -8,10 +10,36 @@ use std::sync::{Arc, Mutex};
 mod fixture;
 use fixture::{ROOT, Server};
 
+const SAMPLE_TIME: i64 = 1_615_900_000;
+fn card(chat: &str, name: &str, size: &str) -> Card {
+    Card {
+        chat: chat.into(),
+        name: name.into(),
+        size: size.into(),
+        minute: SAMPLE_TIME / 60,
+    }
+}
 fn put_attachment(file: &std::path::Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(file, bytes)?;
     filetime::set_file_mtime(file, filetime::FileTime::from_unix_time(1_615_900_000, 0))?;
+    use std::os::fd::AsRawFd;
+    let f = fs::File::open(file)?;
+    let data = format!("0081;{SAMPLE_TIME:08x};WeChat;");
+    // SAFETY: Only set metadata on the file just created in the temp fixture.
+    let ok = unsafe {
+        libc::fsetxattr(
+            f.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            data.as_ptr().cast(),
+            data.len(),
+            0,
+            0,
+        )
+    };
+    if ok != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
 }
 
@@ -47,6 +75,17 @@ fn backup_sync_release_and_selective_recall_over_webdav() -> Result<()> {
     put_attachment(&first, b"tiny")?;
     put_attachment(&second, &data)?;
 
+    let event = card("Chat", "report.txt", "4.0M");
+    assert_eq!(state.observe_cards(&cfg, std::slice::from_ref(&event))?, 0);
+    cfg.recall_enabled = true;
+    state.save(&cfg)?;
+    assert_eq!(
+        state.observe_cards(
+            &cfg,
+            &[event.clone(), card("Another chat", "report.txt", "4B")]
+        )?,
+        2
+    );
     let notices = Arc::new(Mutex::new(Vec::new()));
     let log = notices.clone();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -100,12 +139,17 @@ fn backup_sync_release_and_selective_recall_over_webdav() -> Result<()> {
     assert!(!first.exists() && !second.exists());
     assert!(state.pending(&p.target)?.is_empty());
 
-    let binding = Binding::for_record(big, "Chat", "report.txt", "4.0M")?;
-    cfg.bind(binding.clone())?;
-    cfg.bind(Binding::for_record(&rows[0], "Chat", "report.txt", "4B")?)?;
-    cfg.recall_enabled = true;
-    state.save(&cfg)?;
-    assert!(cfg.binding("Other", "report.txt", "4.0M").is_none());
+    let lookup = || state.match_card(&cfg, &event, &task);
+    assert!(
+        state
+            .match_card(&cfg, &card("Other", "report.txt", "4.0M"), &task)
+            .is_err()
+    );
+    assert!(
+        state
+            .match_card(&cfg, &card("Another chat", "report.txt", "4B"), &task)
+            .is_ok()
+    );
     let count = || vault.state.lock().unwrap().requests.len();
     let before = count();
     let mut collision = big.clone();
@@ -113,14 +157,14 @@ fn backup_sync_release_and_selective_recall_over_webdav() -> Result<()> {
     collision.paths[0] = "test/msg/file/2020-09/report(2).txt".into();
     let other = state.root(&p.target)?.join(collision.manifest());
     files::json(&other, &collision, false)?;
-    assert!(state.recall(&binding, "fixture", &task).is_err());
+    assert!(lookup().is_err());
     assert_eq!(count(), before);
     fs::remove_file(other)?;
-    let (got, stamp) = state.recall(&binding, "fixture", &task)?;
+    let restored = state.recall_choice(lookup()?, "fixture", &task, |_| Ok(true))?;
+    let got = restored.checked_path(&state)?.to_path_buf();
     assert_eq!(got, second);
     assert_eq!(fs::read(&got)?, data);
     assert!(!first.exists());
-    state.ready_to_open(&binding, &got, &stamp)?;
     let log = vault.state.lock().unwrap().requests[before..].to_vec();
     assert_eq!(
         log.iter()
@@ -130,18 +174,18 @@ fn backup_sync_release_and_selective_recall_over_webdav() -> Result<()> {
         vec![&key]
     );
     let after = count();
-    assert!(state.recall(&binding, "fixture", &task).is_err());
+    assert!(lookup().is_err());
     assert_eq!(after, count());
     assert_eq!(state.presence(&cfg, big, false), Presence::Restored);
     assert_eq!(session.backup(None)?.incremental, 1);
     fs::write(&got, b"changed")?;
     assert_eq!(state.presence(&cfg, big, false), Presence::Changed);
-    assert!(state.ready_to_open(&binding, &got, &stamp).is_err());
+    assert!(restored.checked_path(&state).is_err());
     Ok(())
 }
 
 #[test]
-fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> Result<()> {
+fn no_http_until_chat_minute_original_and_focus_agree() -> Result<()> {
     let vault = Server::new();
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
@@ -176,19 +220,28 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
     assert_eq!(session.backup(None)?.incremental, 2);
     let rows = state.rows(&p.target)?;
     let big = rows.iter().find(|r| r.bytes == 4096).unwrap();
-    // v0.2 had no local proof. An otherwise unchanged incremental backup
-    // must not download the object just to build it.
-    fs::remove_file(
-        state
-            .root(&p.target)?
-            .join("wechat-cards-v1")
-            .join(format!("{}.sha256", big.id)),
-    )?;
+    let name = "café.txt";
+    let event = card("Chat", name, "4.0K");
+    let lookup =
+        |s: &Settings, chat: &str, size: &str| state.match_card(s, &card(chat, name, size), &task);
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    cfg.recall_enabled = true;
+    state.save(&cfg)?;
+    let mut wrong_time = event.clone();
+    wrong_time.minute += 1;
+    assert_eq!(
+        state.observe_cards(&cfg, std::slice::from_ref(&wrong_time))?,
+        0
+    );
+    assert_eq!(
+        state.observe_cards(&cfg, &[event.clone(), card("Group", name, "4B")])?,
+        2
+    );
+    assert_eq!(state.observe_cards(&cfg, std::slice::from_ref(&event))?, 0);
     let checkpoint = vault.state.lock().unwrap().requests.len();
     let report = session.backup(None)?;
     assert_eq!(report.incremental, 2);
     assert!(report.issues.is_empty());
-    assert!(state.card_verified(big)?);
     assert!(
         vault.state.lock().unwrap().requests[checkpoint..]
             .iter()
@@ -199,23 +252,12 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
     assert_eq!(peer.connect(&p, "fixture", &task)?.sync()?.added, 2);
     let count = || vault.state.lock().unwrap().requests.len();
     let before = count();
-    let summary = state.wechat_index(true, &task)?;
+    let summary = state.wechat_index(&task)?;
     assert_eq!(
         (summary.verified, summary.candidates, summary.present),
         (2, 2, 2)
     );
-    assert_eq!(peer.wechat_index(true, &task)?.verified, 0);
-    let name = "café.txt";
-    assert!(cfg.wechat.is_empty());
-    assert!(!cfg.recall_enabled);
-    let lookup =
-        |s: &Settings, chat: &str, size: &str| state.match_card(s, chat, name, size, &task);
-    assert!(lookup(&cfg, "Chat", "4.0K").is_err());
-    cfg.match_cards = true;
-    cfg.recall_enabled = true;
-    assert!(state.save(&cfg).is_err());
-    cfg.trusted_chats = ["Chat".into(), "Work".into()].into();
-    state.save(&cfg)?;
+    assert_eq!(peer.wechat_index(&task)?.verified, 0);
     assert!(lookup(&cfg, "Chat", "4.0K").is_err());
     fs::remove_file(&first)?;
     fs::remove_file(&second)?;
@@ -227,18 +269,23 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
     }
     assert!(
         state
-            .match_card(&cfg, "Chat", "CAFÉ.txt", "4.0K", &task)
+            .match_card(&cfg, &card("Chat", "CAFÉ.txt", "4.0K"), &task)
             .is_err()
     );
     assert!(
         state
-            .match_card(&cfg, "Chat", "cafe\u{301}.txt", "4.0K", &task)
+            .match_card(&cfg, &card("Chat", "cafe\u{301}.txt", "4.0K"), &task)
             .is_err()
     );
     peer.save(&cfg)?;
     fs::create_dir_all(peer.source(&cfg, Source::Wechat)?.join("alice/msg/file"))?;
-    assert!(peer.match_card(&cfg, "Chat", name, "4.0K", &task).is_err());
-    let choice = lookup(&cfg, "Work", "4.0KB")?;
+    assert!(peer.match_card(&cfg, &event, &task).is_err());
+    assert!(state.match_card(&cfg, &wrong_time, &task).is_err());
+    assert!(lookup(&cfg, "Work", "4.0K").is_err());
+    assert!(lookup(&cfg, "Chat", "4.0KB").is_err());
+    assert!(lookup(&cfg, "Group", "4B").is_ok());
+    assert_eq!(state.observe_cards(&cfg, &[card("Work", name, "4.0K")])?, 0);
+    let choice = lookup(&cfg, "Chat", "4.0K")?;
     assert_eq!(choice.row(), big);
     assert!(
         state
@@ -258,7 +305,7 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
 
     let stale = lookup(&cfg, "Chat", "4.0K")?;
     let mut changed = cfg.clone();
-    changed.trusted_chats.remove("Chat");
+    changed.recall_enabled = false;
     state.save(&changed)?;
     assert!(
         state
@@ -266,20 +313,15 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
             .is_err()
     );
     state.save(&cfg)?;
-    let mut pinned = cfg.clone();
-    pinned.bind(Binding::for_record(big, "Other", name, "4.0K")?)?;
-    state.save(&pinned)?;
-    assert!(lookup(&pinned, "Chat", "4.0K").is_err());
-    state.save(&cfg)?;
     let alt = root.join("bob/msg/file");
     fs::create_dir_all(&alt)?;
     assert!(lookup(&cfg, "Chat", "4.0K").is_err());
-    assert_eq!(state.wechat_index(false, &task)?.inaccessible, 2);
+    assert_eq!(state.wechat_index(&task)?.inaccessible, 2);
     fs::remove_dir_all(root.join("bob"))?;
     let local = folder.join("CAFE\u{301} (3).TXT");
     put_attachment(&local, &vec![9; 4102])?;
     assert!(lookup(&cfg, "Chat", "4.0K").is_err());
-    let summary = state.wechat_index(false, &task)?;
+    let summary = state.wechat_index(&task)?;
     assert_eq!(
         (summary.local_conflicts, summary.ambiguous, summary.missing),
         (1, 1, 1)
@@ -294,7 +336,7 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
     let path = state.root(&p.target)?.join(twin.manifest());
     files::json(&path, &twin, false)?;
     assert!(lookup(&cfg, "Chat", "4.0K").is_err());
-    assert_eq!(state.wechat_index(false, &task)?.ambiguous, 1);
+    assert_eq!(state.wechat_index(&task)?.ambiguous, 1);
     assert!(
         state
             .recall_choice(stale, "fixture", &task, |_| panic!("collision"))
@@ -321,6 +363,9 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
         false,
     )?;
     assert!(lookup(&changed, "Chat", "4.0K").is_err());
+    let current = state.wechat_index_for(&task, Some(&p.target))?;
+    assert_eq!((current.documents, current.ambiguous), (2, 1));
+    assert_eq!(state.wechat_index(&task)?.documents, 3);
     state.save(&cfg)?;
 
     let file = state.root(&p.target)?.join(big.manifest());
@@ -400,5 +445,79 @@ fn inferred_click_has_no_http_until_exact_scope_provenance_and_focus_agree() -> 
     state.save(&cfg)?;
     assert!(got.checked_path(&state).is_err());
     assert_eq!(count(), before + 2);
+    Ok(())
+}
+
+#[test]
+fn passive_and_preview_evidence_is_local_and_revocable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let state = State::new(&base.join("home"), &base.join("app"))?;
+    fs::create_dir(base.join("vault"))?;
+    let p = Profile::folder(
+        "Files".into(),
+        &base.join("vault"),
+        Policy {
+            sources: [Source::Wechat].into(),
+            minimum_mib: 0,
+            ..Default::default()
+        },
+    )?;
+    let mut s = Settings {
+        recall_enabled: true,
+        ..Default::default()
+    };
+    assert!(!s.captures_cards(), "no storage, no observation");
+    s.upsert(p.clone())?;
+    assert!(s.captures_cards());
+    state.save(&s)?;
+    let task = Task::default();
+    let root = state.source(&s, Source::Wechat)?.join("test/msg/file");
+    let primary = root.join("2021-03/budget(1).txt");
+    put_attachment(&primary, b"data")?;
+    let mut delayed = card("Project", "budget.txt", "4B");
+    delayed.minute -= 126;
+    let visible = card("Other", "budget.txt", "4B");
+    let same = std::slice::from_ref(&visible);
+    // Metadata alone cannot explain a late download. The other month
+    // includes a possible alias. After it clears, the preview may help.
+    assert_eq!(state.observe_cards(&s, std::slice::from_ref(&delayed))?, 0);
+    assert_eq!(state.observe_preview(&s, &delayed, "budget.txt")?, 0);
+    let other = root.join("2021-02/BUDGET (2).txt");
+    put_attachment(&other, b"also")?;
+    assert_eq!(state.observe_cards(&s, same)?, 0);
+    assert_eq!(state.observe_preview(&s, &delayed, "budget(1).txt")?, 0);
+    fs::remove_file(other)?;
+    assert_eq!(state.observe_preview(&s, &delayed, "budget(1).txt")?, 1);
+    assert_eq!(state.connect(&p, "", &task)?.backup(None)?.added, 1);
+    let row = state.rows(&p.target)?.remove(0);
+    let index = state.wechat_index(&task)?;
+    assert_eq!(index.status(&row), Some(CardStatus::Present));
+    assert_eq!(index.displayed_minute(&row), Some(delayed.minute));
+    let card_dir = state.data.join("wechat/cards");
+    let file = files::list(&card_dir)?.remove(0);
+    let original = fs::read(&file)?;
+    assert!(!std::str::from_utf8(&original)?.contains(&delayed.chat));
+    let key = state.data.join(".keys/wechat");
+    let secret = fs::read(&key)?;
+    assert_eq!(secret.len(), 32);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o077, 0);
+    fs::write(&key, [43u8; 32])?;
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    fs::write(&key, secret)?;
+    let mut changed: serde_json::Value = serde_json::from_slice(&original)?;
+    changed["Unique"]["minute"] = serde_json::json!(visible.minute);
+    files::json(&file, &changed, true)?;
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    fs::write(&file, original)?;
+    assert_eq!(state.wechat_index(&task)?.verified, 1);
+    // Another live conversation now supplies a contradictory observation.
+    assert_eq!(state.observe_cards(&s, same)?, 1);
+    assert_eq!(state.observe_preview(&s, &delayed, "budget(1).txt")?, 0);
+    assert_eq!(state.wechat_index(&task)?.verified, 0);
+    fs::remove_file(primary)?;
+    assert!(state.match_card(&s, &delayed, &task).is_err());
+    assert!(state.match_card(&s, &visible, &task).is_err());
     Ok(())
 }

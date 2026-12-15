@@ -11,7 +11,6 @@ fn trace(code: &'static str) {
 pub use native::{request_permission, trusted};
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -19,9 +18,9 @@ use anyhow::{Result, ensure};
 use objc2::MainThreadMarker;
 
 use crate::state::{
-    History, Label, card_matches, panel_label, receive_label, sensible_chat, unique_card,
+    History, Label, card_label, panel_label, receive_label, sensible_chat, unique_card,
 };
-use crate::{DEFAULT_CHAT, Hit};
+use crate::{Hit, VisibleCard, clock};
 use native::{
     Ax, Budget, Rect, Requirement, Running, Window, matching_window, only_front_running, windows,
 };
@@ -97,6 +96,7 @@ struct Session {
     source: Option<Main>,
     active: Option<Active>,
     clicks: Option<click::Monitor>,
+    preview: Option<(VisibleCard, String)>,
 }
 
 impl Session {
@@ -109,6 +109,7 @@ impl Session {
             source: None,
             active: None,
             clicks: None,
+            preview: None,
         })
     }
 
@@ -116,6 +117,7 @@ impl Session {
         self.history.interrupt();
         self.source = None;
         self.clicks = None;
+        self.preview = None;
         self.active = None;
     }
 
@@ -141,7 +143,8 @@ impl Session {
         }
     }
 
-    fn poll(&mut self, chats: &BTreeSet<String>) -> Option<Hit> {
+    fn poll(&mut self) -> Option<Hit> {
+        self.preview = None;
         let at = Instant::now();
         let budget = Budget::new(self.process);
         let Some(frames) = windows(self.process, &budget) else {
@@ -187,7 +190,7 @@ impl Session {
             if self.active.is_none() {
                 let layout = chat_layout(focus, &budget)?;
                 let title = layout.title(&budget)?;
-                if chats.contains(&title) {
+                if title.trim() == title {
                     return Some(Main {
                         title,
                         ax: focus.clone(),
@@ -270,16 +273,30 @@ impl Session {
             return None;
         }
         let chat = &source.title;
-        let label = receive_panel(&panel, &budget).or_else(|| {
-            trace("panel-signature");
-            None
-        })?;
         budget.still_foreground()?;
         if !source_is_bound(&source, chat, &list, &frames, &budget) {
             trace("changed-source");
             return None;
         }
-        let Some(bubble) = unique_visible_card(&source, &label, &budget) else {
+        let Some(label) = receive_panel(&panel, &budget) else {
+            // This may be a user opening a local file *inside* WeChat.
+            // A preview supplies extra evidence only. It never creates a Hit
+            // and can never be closed or cause a network operation.
+            let disk = preview_name(&panel, &budget)?;
+            let card = preview_card(&source, point, &budget)?;
+            if preview_name(&panel, &budget)? == disk
+                && self.app.node("AXFocusedWindow", &budget)? == panel
+                && source_is_bound(&source, chat, &list, &frames, &budget)
+                && budget.still_foreground().is_some()
+                && self.history.claim(frame.id)
+            {
+                self.interrupt();
+                self.preview = Some((card, disk));
+                trace("local-preview");
+            }
+            return None;
+        };
+        let Some((bubble, minute)) = unique_visible_card(&source, &label, &budget) else {
             trace("card-not-unique");
             return None;
         };
@@ -303,6 +320,7 @@ impl Session {
             name: label.name,
             size: label.size,
             chat: chat.to_owned(),
+            minute,
             window: frame.id,
             permit: Rc::new(Cell::new(false)),
         };
@@ -315,7 +333,7 @@ impl Session {
         Some(hit)
     }
 
-    fn verified_panel(&self, hit: &Hit, chats: &BTreeSet<String>, budget: &Budget) -> Option<Ax> {
+    fn verified_panel(&self, hit: &Hit, budget: &Budget) -> Option<Ax> {
         let active = self.active.as_ref()?;
         if !self.clicks.as_ref()?.uninterrupted()
             || !Rc::ptr_eq(&hit.permit, &active.hit.permit)
@@ -323,7 +341,7 @@ impl Session {
             || hit.window != active.hit.window
             || hit.name != active.hit.name
             || hit.size != active.hit.size
-            || !chats.contains(&hit.chat)
+            || hit.minute != active.hit.minute
             || hit.chat != active.hit.chat
         {
             return None;
@@ -341,7 +359,8 @@ impl Session {
         let label = receive_panel(&focus, budget)?;
         if label.name != hit.name
             || label.size != hit.size
-            || unique_visible_card(&active.main, &label, budget)? != active.bubble
+            || unique_visible_card(&active.main, &label, budget)?
+                != (active.bubble.clone(), hit.minute)
             || self.app.node("AXFocusedWindow", budget)? != focus
         {
             return None;
@@ -351,61 +370,46 @@ impl Session {
     }
 }
 
-/// A main-thread observer for an explicitly selected WeChat conversation.
+/// A main-thread observer restricted to the foreground conversation.
 pub struct Observer {
     _main_thread: MainThreadMarker,
-    chats: BTreeSet<String>,
     requirement: Requirement,
     session: Option<Session>,
     rejected: Option<Running>,
 }
 
 impl Observer {
-    /// Observe the default File Transfer Assistant conversation.
     pub fn new() -> Result<Self> {
-        Self::for_chat(DEFAULT_CHAT)
-    }
-
-    /// Select exactly one conversation (also used for legacy bindings).
-    pub fn for_chat(chat: &str) -> Result<Self> {
-        Self::for_chats(&[chat.to_owned()].into())
-    }
-
-    /// No wildcard or partial matching. Inspect bubbles only after the
-    /// current conversation title is present in this non-empty allowlist.
-    pub fn for_chats(chats: &BTreeSet<String>) -> Result<Self> {
-        ensure!(
-            !chats.is_empty() && chats.iter().all(|c| sensible_chat(c) && c.trim() == c),
-            "请先添加至少一个完整的聊天标题"
-        );
         let main_thread = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("the WeChat observer requires the main thread"))?;
         Ok(Self {
             _main_thread: main_thread,
-            chats: chats.clone(),
             requirement: Requirement::new()?,
             session: None,
             rejected: None,
         })
     }
 
-    /// Replace the conversation binding and invalidate any pending receive hit.
-    pub fn bind_chat(&mut self, chat: &str) -> Result<()> {
-        ensure!(
-            sensible_chat(chat) && chat.trim() == chat,
-            "a single exact conversation title is required"
-        );
-        if self.chats.len() != 1 || !self.chats.contains(chat) {
-            self.chats = [chat.to_owned()].into();
-            self.interrupt();
-        }
-        Ok(())
+    /// Only collect file labels below a timestamp in a stable foreground chat.
+    /// Never open, scroll, log, or persist other messages or the compose field.
+    pub fn visible_cards(&self) -> Vec<VisibleCard> {
+        objc2::rc::autoreleasepool(|_| {
+            self.session
+                .as_ref()
+                .and_then(|s| visible_cards(s, &Budget::new(s.process)))
+                .unwrap_or_default()
+        })
     }
 
     fn interrupt(&mut self) {
         if let Some(session) = &mut self.session {
             session.interrupt();
         }
+    }
+
+    /// Consume a local preview at most once, on the frame it was seen.
+    pub fn take_preview(&mut self) -> Option<(VisibleCard, String)> {
+        self.session.as_mut()?.preview.take()
     }
 
     /// Drop the process-specific click tap and any incomplete transition
@@ -462,7 +466,7 @@ impl Observer {
             }
             monitor.expire();
         }
-        let hit = session.poll(&self.chats);
+        let hit = session.poll();
         if session.source.is_some() && session.clicks.is_none() {
             match click::Monitor::new(process) {
                 Ok(monitor) => session.clicks = Some(monitor),
@@ -485,7 +489,7 @@ impl Observer {
         trusted()
             && self.session.as_ref().is_some_and(|session| {
                 session
-                    .verified_panel(hit, &self.chats, &Budget::new(session.process))
+                    .verified_panel(hit, &Budget::new(session.process))
                     .is_some()
             })
     }
@@ -509,7 +513,7 @@ impl Observer {
         self.requirement.verify(session.process)?;
         let budget = Budget::new(session.process);
         let panel = session
-            .verified_panel(hit, &self.chats, &budget)
+            .verified_panel(hit, &budget)
             .ok_or_else(|| anyhow::anyhow!("the verified receive panel is no longer active"))?;
         let close = close_button(&panel, &budget, session.process.pid).ok_or_else(|| {
             anyhow::anyhow!("the matched receive panel has no unambiguous close button")
@@ -532,7 +536,7 @@ impl Observer {
 impl Layout {
     fn title(&self, budget: &Budget) -> Option<String> {
         budget.still_foreground()?;
-        let values = self.header.captions(budget, false)?;
+        let values = self.header.captions(budget)?;
         let mut labels = values.into_iter().filter(|value| sensible_chat(value));
         let first = labels.next()?;
         labels.all(|label| label == first).then_some(first)
@@ -627,25 +631,160 @@ fn visible_clip(main: &Main, budget: &Budget) -> Option<Rect> {
         .intersection(main.ax.rect(budget)?)
 }
 
-fn unique_visible_card(main: &Main, label: &Label, budget: &Budget) -> Option<Ax> {
+fn separator(node: &Ax, bubble: &Ax, clip: Rect, budget: &Budget) -> Option<i64> {
+    let (id, role, _) = node.flags(budget)?;
+    let bounds = node.rect(budget)?;
+    if !id.is_empty()
+        || role != "AXStaticText"
+        || clip.intersection(bounds).is_none()
+        || !bounds.above(bubble.rect(budget)?)
+    {
+        return None;
+    }
+    clock::minute(&node.captions(budget)?)
+}
+
+/// The pinned client exposes file labels in AXTitle. Ignore input fields,
+/// sender controls, other messages' values, descriptions and help text.
+fn bubble_label(node: &Ax, budget: &Budget) -> Option<Option<Label>> {
+    let title = node.text("AXTitle", budget)?;
+    if !title.starts_with("文件\n") {
+        return Some(None);
+    }
+    card_label(&[title])
+}
+
+fn preview_name(panel: &Ax, budget: &Budget) -> Option<String> {
+    if panel.flags(budget)?.1 != "AXWindow" || panel.text("AXTitle", budget)? != "预览" {
+        return None;
+    }
+    let mut name = None;
+    let mut buttons = 0;
+    for node in panel.nodes("AXChildren", PANEL_CHILD_LIMIT, budget)? {
+        let (id, role, _) = node.flags(budget)?;
+        if !id.is_empty() {
+            return None;
+        }
+        match role.as_str() {
+            "AXStaticText" if name.is_none() => name = Some(node.text("AXValue", budget)?),
+            "AXButton" => buttons += 1,
+            _ => return None,
+        }
+    }
+    (buttons >= 3).then_some(name)?
+}
+
+fn preview_card(main: &Main, point: [f64; 2], budget: &Budget) -> Option<VisibleCard> {
+    let clip = visible_clip(main, budget)?;
+    let mut matched = None;
+    for node in main.layout.cards.nodes("AXChildren", CARD_LIMIT, budget)? {
+        let (id, role, _) = node.flags(budget)?;
+        if id == "chat_bubble_item_view"
+            && role == "AXStaticText"
+            && clip
+                .intersection(node.rect(budget)?)
+                .is_some_and(|r| r.contains(point))
+            && matched.replace(node).is_some()
+        {
+            return None;
+        }
+    }
+    let node = matched?;
+    let label = bubble_label(&node, budget)??;
+    let (verified, minute) = unique_visible_card(main, &label, budget)?;
+    if verified != node || !clip.intersection(node.rect(budget)?)?.contains(point) {
+        return None;
+    }
+    Some(VisibleCard {
+        chat: main.title.clone(),
+        name: label.name,
+        size: label.size,
+        minute,
+    })
+}
+
+fn visible_cards(session: &Session, budget: &Budget) -> Option<Vec<VisibleCard>> {
+    let main = session.source.as_ref()?;
+    if session.active.is_some() || !trusted() {
+        return None;
+    }
+    let still_here = || {
+        budget.still_foreground()?;
+        let window = session.app.node("AXFocusedWindow", budget)?;
+        if window != main.ax {
+            return None;
+        }
+        let list = session.app.nodes("AXWindows", WINDOW_LIMIT, budget)?;
+        let frames = windows(session.process, budget)?;
+        source_is_bound(main, &main.title, &list, &frames, budget).then_some(())
+    };
+    still_here()?;
+    let clip = visible_clip(main, budget)?;
+    let children = main.layout.cards.nodes("AXChildren", CARD_LIMIT, budget)?;
+    let mut labels = Vec::new();
+    for pair in children.windows(2) {
+        let node = &pair[1];
+        let (id, role, _) = node.flags(budget)?;
+        if id != "chat_bubble_item_view"
+            || role != "AXStaticText"
+            || clip.intersection(node.rect(budget)?).is_none()
+        {
+            continue;
+        }
+        // Only examine the immediately adjacent group label, never walk
+        // backwards through messages or infer times for a sequence of cards.
+        let Some(minute) = separator(&pair[0], node, clip, budget) else {
+            continue;
+        };
+        budget.still_foreground()?;
+        let Some(file) = bubble_label(node, budget)? else {
+            continue;
+        };
+        labels.push(VisibleCard {
+            chat: main.title.clone(),
+            name: file.name,
+            size: file.size,
+            minute,
+        });
+    }
+    // Scrolling or switching tabs can replace the nodes during the AX reads.
+    if labels.is_empty()
+        || !clip.near(visible_clip(main, budget)?)
+        || main.layout.cards.nodes("AXChildren", CARD_LIMIT, budget)? != children
+    {
+        return None;
+    }
+    still_here()?;
+    Some(labels)
+}
+
+fn unique_visible_card(main: &Main, label: &Label, budget: &Budget) -> Option<(Ax, i64)> {
     let clip = visible_clip(main, budget)?;
     let children = main.layout.cards.nodes("AXChildren", CARD_LIMIT, budget)?;
     let mut selected = None;
-    let matches = children.iter().map(|node| {
-        let (id, _, _) = node.flags(budget)?;
-        if id != "chat_bubble_item_view" || clip.intersection(node.rect(budget)?).is_none() {
+    let matches = children.iter().enumerate().map(|(i, node)| {
+        let (id, role, _) = node.flags(budget)?;
+        if id != "chat_bubble_item_view"
+            || role != "AXStaticText"
+            || clip.intersection(node.rect(budget)?).is_none()
+        {
             return Some(false);
         }
-        // Only request a bubble's type/title metadata after a fresh receive
-        // panel and a matching foreground conversation have been identified.
+        // At click time also veto a second matching card without a timestamp.
         budget.still_foreground()?;
-        let matched = card_matches(&node.captions(budget, true)?, label)?;
+        let matched = bubble_label(node, budget)?.as_ref() == Some(label);
         if matched {
-            selected = Some(node.clone());
+            selected = Some((
+                node.clone(),
+                separator(&children[i.checked_sub(1)?], node, clip, budget)?,
+            ));
         }
         Some(matched)
     });
-    if !unique_card(matches) {
+    if !unique_card(matches)
+        || main.layout.cards.nodes("AXChildren", CARD_LIMIT, budget)? != children
+        || !clip.near(visible_clip(main, budget)?)
+    {
         return None;
     }
     selected
@@ -677,12 +816,12 @@ fn receive_panel(panel: &Ax, budget: &Budget) -> Option<Label> {
                 "AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton"
             )
         {
-            let captions = node.captions(budget, false)?;
+            let captions = node.captions(budget)?;
             if captions.iter().any(|text| receive_label(text)) {
                 receive += 1;
             }
         } else if matches!(role.as_str(), "AXStaticText" | "AXGroup" | "AXUnknown") {
-            labels.extend(node.captions(budget, false)?);
+            labels.extend(node.captions(budget)?);
         }
     }
     let unique = panel_label(&labels, receive == 1);

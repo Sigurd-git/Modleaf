@@ -226,7 +226,7 @@ impl Fields<'_> {
         .into_iter()
         .flatten()
         {
-            // Swift Date's Codable representation is seconds since 2001.
+            // Archive dates use seconds since 2001.
             // The file timestamp above is already an ordinary Unix timestamp.
             if timestamp.is_finite() {
                 let timestamp = (timestamp.floor() as i64).saturating_add(APPLE_EPOCH);
@@ -390,7 +390,7 @@ mod tests {
             .timestamp()
     }
 
-    fn swift_date(year: i32, month: u32, day: u32) -> f64 {
+    fn archive_date(year: i32, month: u32, day: u32) -> f64 {
         (unix_date(year, month, day) - APPLE_EPOCH) as f64
     }
 
@@ -401,7 +401,7 @@ mod tests {
             paths: vec![path.into()],
             bytes: STAMP.size,
             sha256: "0123456789abcdef".repeat(4),
-            archived: swift_date(2025, 4, 6),
+            archived: archive_date(2025, 4, 6),
             stamp: Stamp {
                 mtime: unix_date(2025, 3, 5),
                 ..STAMP
@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn search_wechat_file_with_old_swift_examples() {
+    fn search_wechat_file_by_name_source_id_and_path() {
         let wechat = row(Source::Wechat, "account/msg/file/2026-01/季度 Report.pdf");
         let copy = row(Source::Wechat, "other/msg/file/2026-01/季度 Report.pdf");
         let whatsapp = row(Source::Whatsapp, "chat/1/2/季度 Report.pdf");
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn search_title_id_project_and_dates_with_old_swift_examples() {
+    fn search_title_id_project_and_dates() {
         let mut codex = row(
             Source::Codex,
             format!("archived_sessions/rollout-2025-01-07T03-04-05-{CODEX_ID}.jsonl"),
@@ -453,7 +453,7 @@ mod tests {
         codex.session = Some(Session {
             title: "Harbor original".into(),
             project: Some("/workspace/harbor".into()),
-            started: Some(swift_date(2025, 1, 2)),
+            started: Some(archive_date(2025, 1, 2)),
             id: CODEX_ID.into(),
         });
 

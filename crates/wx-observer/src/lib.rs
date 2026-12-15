@@ -1,5 +1,5 @@
 //! Observes newly shown WeChat file receive windows and matches them to a single
-//! visible file card in an explicitly selected conversation.
+//! visible file card in the current foreground conversation.
 
 use std::fmt;
 
@@ -19,6 +19,8 @@ pub fn wait_for_ui(duration: std::time::Duration) {
 }
 
 #[cfg(any(target_os = "macos", test))]
+mod clock;
+#[cfg(any(target_os = "macos", test))]
 mod state;
 
 #[cfg(target_os = "macos")]
@@ -27,8 +29,14 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::{Observer, request_permission, trusted};
 
-/// The default conversation observed when no binding is supplied.
-pub const DEFAULT_CHAT: &str = "文件传输助手";
+/// Ephemeral file-card metadata. Never log titles or other chat contents.
+#[derive(Clone, Eq, PartialEq)]
+pub struct VisibleCard {
+    pub chat: String,
+    pub name: String,
+    pub size: String,
+    pub minute: i64,
+}
 
 /// The displayed identity of a single, freshly matched file card.
 ///
@@ -39,6 +47,7 @@ pub struct Hit {
     pub name: String,
     pub size: String,
     pub chat: String,
+    pub minute: i64,
     pub window: u32,
     #[cfg(target_os = "macos")]
     permit: std::rc::Rc<std::cell::Cell<bool>>,
@@ -64,15 +73,12 @@ impl Observer {
         anyhow::bail!("WeChat window observation requires macOS")
     }
 
-    pub fn for_chats(_: &std::collections::BTreeSet<String>) -> anyhow::Result<Self> {
-        Self::new()
-    }
-    pub fn for_chat(_: &str) -> anyhow::Result<Self> {
-        Self::new()
+    pub fn visible_cards(&self) -> Vec<VisibleCard> {
+        Vec::new()
     }
 
-    pub fn bind_chat(&mut self, _: &str) -> anyhow::Result<()> {
-        anyhow::bail!("WeChat window observation requires macOS")
+    pub fn take_preview(&mut self) -> Option<(VisibleCard, String)> {
+        None
     }
 
     pub fn suspend(&mut self) {}

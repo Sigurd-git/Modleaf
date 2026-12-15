@@ -1,4 +1,4 @@
-//! Append-only Harborleaf v1 WebDAV archives.
+//! Append-only Modleaf WebDAV archives.
 //!
 //! WebDAV access uses the caller's account directly. Only an operation's
 //! random staging paths are written with PUT or removed with DELETE.
@@ -93,7 +93,7 @@ impl Dav {
         })
     }
 
-    /// The original Swift Harborleaf v1 target hash for the same settings.
+    /// Stable target hash of the full directory URL and account.
     pub fn identity(&self) -> String {
         self.addresses.identity.clone()
     }
@@ -481,8 +481,8 @@ impl Dav {
         let from = self.stage("objects")?;
         let occupied = self.stage("objects")?;
         let empty = self.stage("objects")?;
-        let first = b"harborleaf-move-source";
-        let second = b"harborleaf-move-destination";
+        let first = b"modleaf-move-source";
+        let second = b"modleaf-move-destination";
         let mut owned = Vec::new();
         let result = (|| {
             for (url, data) in [(&from, first.as_slice()), (&occupied, second.as_slice())] {

@@ -1,6 +1,6 @@
 # Leaf Archive Transfer
 
-A synchronous Rust library for reading and publishing Harborleaf v1 archive
+A synchronous Rust library for reading and publishing Modleaf archive
 objects and manifests over direct FTP, explicit FTPS and SFTP. TLS, SSH and SFTP
 run in Rust. This library does not launch any external commands. On each
 platform, the operating system supplies the trust anchors for FTPS.
@@ -12,8 +12,7 @@ platform, the operating system supplies the trust anchors for FTPS.
 - `root` addresses an existing server directory. Relative paths start at the
   authenticated server working directory. `directory` is the existing archive
   directory name. Supply the 64-character lowercase hexadecimal `identity`
-  from the original archive profile. For an existing Harborleaf profile,
-  preserve its identity derivation and the original root string it hashed.
+  from the configured archive profile. Keep its original root string.
 - Plaintext FTP is accepted for loopback, RFC 1918 IPv4, and RFC 6598 IPv4
   shared space. Only the literal hostname `localhost` is accepted, and it must
   resolve to a loopback address. Passive data connections always use the IP
@@ -30,7 +29,7 @@ platform, the operating system supplies the trust anchors for FTPS.
 
 ## Archive layout and integrity
 
-Under `<root>/<directory>/harborleaf-transfer-v1/<identity>`, logical keys map
+Under `<root>/<directory>/modleaf-transfer-v1/<identity>`, logical keys map
 to these remote directories.
 
 | Logical key | Slot |
@@ -72,7 +71,7 @@ or implicit TLS on the FTPS port is performed.
 On Rust 1.95, run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 and `cargo test`. The optional `independent_loopback` integration test requires
 new disposable loopback fixtures and explicitly supplied
-`LEAF_ARCHIVE_FIXTURE_DIR`. It exercises the original storage layout and public
+`LEAF_ARCHIVE_FIXTURE_DIR`. It exercises the storage layout and public
 API against independent servers, including protected data connections, bad
 host keys, bad certificates, archive identity mismatches and on-disk corruption.
 The fixture contract is documented at the top of `tests/loopback.rs`.

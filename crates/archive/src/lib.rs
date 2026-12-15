@@ -20,8 +20,6 @@ mod vault;
 pub use vault::*;
 mod catalog;
 pub use catalog::*;
-mod legacy;
-pub use legacy::*;
 mod task;
 pub use task::*;
 mod session;
