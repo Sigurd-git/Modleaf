@@ -77,37 +77,38 @@ pub fn card_name(disk: &str) -> String {
 fn normalize(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).collect()
 }
-pub fn can_open(name: &str) -> bool {
-    component(name)
-        && name == name.trim()
-        && !name
+/// Choose a destination only after an authenticated click and verified write-back.
+/// Archive and disk-image handlers could extract or mount content on open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecallAction {
+    Open,
+    Preview,
+}
+
+pub fn recall_action(name: &str) -> Option<RecallAction> {
+    if !component(name)
+        || name != name.trim()
+        || name.starts_with('.')
+        || name
             .chars()
-            .any(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        && matches!(
-            extension(name).as_str(),
-            "pdf"
-                | "txt"
-                | "csv"
-                | "docx"
-                | "xlsx"
-                | "pptx"
-                | "epub"
-                | "pages"
-                | "numbers"
-                | "key"
-                | "jpg"
-                | "jpeg"
-                | "png"
-                | "webp"
-                | "heic"
-                | "gif"
-                | "mp4"
-                | "mov"
-                | "m4v"
-                | "m4a"
-                | "mp3"
-                | "aac"
-        )
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    match extension(name).as_str() {
+        "zip" | "rar" | "gz" | "dmg" | "doc" => Some(RecallAction::Preview),
+        "pdf" | "txt" | "csv" | "docx" | "xlsx" | "pptx" | "epub" | "pages" | "numbers" | "key"
+        | "jpg" | "jpeg" | "png" | "webp" | "heic" | "gif" | "mp4" | "mov" | "m4v" | "m4a"
+        | "mp3" | "aac" => Some(RecallAction::Open),
+        _ => None,
+    }
+}
+pub fn can_recall(name: &str) -> bool {
+    recall_action(name).is_some()
+}
+/// Opening a temporary copy in its default app remains a separate permission.
+pub fn can_open(name: &str) -> bool {
+    recall_action(name) == Some(RecallAction::Open)
 }
 pub fn valid_chat(title: &str) -> bool {
     !title.is_empty()
@@ -155,6 +156,34 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovered_archives_preview_without_opening_default_apps() {
+        for name in [
+            "物料.zip",
+            "Report.DOC",
+            "A.tar.gz",
+            "data.RAR",
+            "Image.dmg",
+        ] {
+            assert_eq!(recall_action(name), Some(RecallAction::Preview));
+            assert!(can_recall(name) && !can_open(name));
+        }
+        assert_eq!(recall_action("日程.pdf"), Some(RecallAction::Open));
+        for bad in [
+            "test.zip.command",
+            "../disk.dmg",
+            ".hidden.zip",
+            "x\u{202e}.doc",
+            "x.dmg ",
+            "trigger.app",
+            "a.pkg",
+            "b.scpt",
+            "x.docm",
+        ] {
+            assert_eq!(recall_action(bad), None);
+        }
+    }
+
     #[test]
     fn renamed_files_and_rounded_sizes_are_ambiguous() {
         assert_eq!(card_name("文档(1).txt"), "文档.txt");

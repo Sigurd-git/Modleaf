@@ -309,6 +309,25 @@ impl Desktop {
                     }
                 }
             });
+            if index.historical > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(format!("历史匹配  {} 份", index.historical))
+                        .on_hover_text("筛选经过两次微信搜索核对的历史文件")
+                        .clicked()
+                    {
+                        show = Some(Some(CardFilter::Historical));
+                    }
+                    ui.label(caption(if index.historical_preview > 0 {
+                        format!(
+                            "已计入上方统计。其中 {} 份取回后使用系统预览。",
+                            index.historical_preview
+                        )
+                    } else {
+                        "已计入上方统计。两次搜索一致，未核验本机原件。".to_owned()
+                    }));
+                });
+            }
             if manual > 0 {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(caption("手动取回原因"));
@@ -330,7 +349,7 @@ impl Desktop {
                     }
                 });
             }
-            ui.label(caption(if index.verified == 0 {
+            ui.label(caption(if index.verified == 0 && index.historical == 0 {
                 "缺少可核对的原件时，文件仍在归档里。点击上方数字可查看和手动取回。"
             } else {
                 "点上方数字查看文档。点击微信卡片时会再核对所有位置，图片和视频请从「归档文件」取回。"
@@ -406,11 +425,13 @@ impl Desktop {
                 "仅当你点击原卡片且微信弹出新的「接收文件」窗口时，才会尝试取回。",
             ));
             ui.label(caption(
-                "点击时需要看见卡片上方的时间。聊天、时间、名称或大小不符时，请从归档手动取回。",
+                "点击时需看见卡片上方的时间。聊天、时间、名称或大小不符时不会下载。",
             ));
             ui.collapsing("匹配依据与隐私", |ui| {
-                ui.label(caption("核对聊天、消息时间、文件名、访达选中的路径和文件内容。搜索结果省略大小时，用原件字节数核实。关联时不会下载。"));
-                ui.label(caption("本机关联记录只保留带密钥的摘要和时间，不保存聊天标题。正常浏览时也能根据卡片、微信的下载时间或预览关联。微信未提供消息编号，同名同大小且时间恰好一致仍有误配风险。"));
+                ui.label(caption("有原件时，核对聊天、消息时间、文件名、访达选中的路径和文件内容。微信省略大小时，用原件字节数核实。关联时不会下载。"));
+                ui.label(caption("历史匹配需两次搜索一致、全名和大小相符、消息与文件修改在同一分钟且无冲突。部分大小来自本机画面识别。微信未提供消息编号，仍可能误配。"));
+                ui.label(caption("ZIP、RAR、GZ、DMG 和 DOC 也能自动取回。校验后用系统预览，不自动解压、挂载或启动 Word。"));
+                ui.label(caption("关联凭据只保存在本机，包含校验摘要、显示大小和时间，不含聊天标题。"));
             });
             if let Some(line) = issue {
                 ui.add_space(2.);

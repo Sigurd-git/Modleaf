@@ -1,6 +1,6 @@
-//! Local-only provenance. A signed WeChat window and a verified, still
-//! present original are independent inputs. Neither a click on a missing
-//! item nor syncing a manifest can create the required pair.
+//! Local-only provenance. Normal matching requires a verified original.
+//! Historical matches have a separate, read-only trust path. Clicking a
+//! missing item or syncing a manifest cannot create either kind of proof.
 use super::*;
 use chrono::{Local, TimeZone};
 use ring::{
@@ -12,6 +12,24 @@ use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 mod history;
+mod reconciled;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Evidence {
+    Original(i64),
+    Historical {
+        minute: i64,
+        preview_only: bool,
+        visual_size: bool,
+    },
+}
+impl Evidence {
+    pub(super) fn minute(self) -> i64 {
+        match self {
+            Self::Original(m) | Self::Historical { minute: m, .. } => m,
+        }
+    }
+}
 pub use history::{HistoryJob, HistoryScope};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -27,8 +45,8 @@ impl Card {
     pub(super) fn fits_file(&self, name: &str, bytes: u64) -> bool {
         self.minute > 0
             && valid_chat(&self.chat)
-            && can_open(name)
-            && can_open(&self.name)
+            && can_recall(name)
+            && can_recall(&self.name)
             && (self.name == name || self.name == card_name(name))
             && index::display_labels(bytes).iter().any(|size| {
                 self.size == *size
@@ -193,7 +211,7 @@ impl State {
             || r.media() != Media::Document
             || r.paths.len() != 1
             || r.migration.is_some()
-            || !can_open(r.name())
+            || !can_recall(r.name())
         {
             return Ok(());
         }
@@ -210,17 +228,21 @@ impl State {
     }
 
     pub(super) fn origin(&self, r: &Record, card: Option<&Card>) -> Result<Option<i64>> {
+        Ok(self.evidence(r, card)?.map(Evidence::minute))
+    }
+
+    pub(super) fn evidence(&self, r: &Record, card: Option<&Card>) -> Result<Option<Evidence>> {
         if r.paths.len() != 1 {
             return Ok(None);
         }
         if let Some(decision) = self.history_origin(r, card)? {
-            return Ok(decision);
+            return Ok(decision.map(Evidence::Original));
         }
         if r.stamp.links != 1 || r.migration.is_some() {
             return Ok(None);
         }
         let Some(bytes) = fs::absent(fs::small(&self.receipt_path(r)?, 512))? else {
-            return Ok(None);
+            return self.reconciled(r, card);
         };
         let file = file_key(&r.paths[0], &r.stamp)?;
         let path = self.observation_path(&file)?;
@@ -250,7 +272,7 @@ impl State {
         {
             return Ok(None);
         }
-        Ok(Some(minute))
+        Ok(Some(Evidence::Original(minute)))
     }
 
     /// A visible card can qualify without a manual opening when the original
@@ -279,7 +301,7 @@ impl State {
         let now = Local::now().timestamp().div_euclid(60);
         let relevant: Vec<_> = cards
             .iter()
-            .filter(|c| valid_chat(&c.chat) && can_open(&c.name) && (1..=now).contains(&c.minute))
+            .filter(|c| valid_chat(&c.chat) && can_recall(&c.name) && (1..=now).contains(&c.minute))
             .collect();
         if relevant.is_empty() {
             return Ok(0);

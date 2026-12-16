@@ -319,10 +319,35 @@ impl Watcher {
                             .dismiss_verified(&req.hit)
                             .context("文件已取回，微信窗口验证失败，请手动打开")?;
                         let path = restored.checked_path(state)?;
-                        modleaf_platform::open_file(path)
-                            .context("文件已取回，请从微信原位置打开")?;
+                        let action = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(leaf_archive::recall_action)
+                            .context("文件已取回，无法确定打开方式")?;
+                        let outcome = match action {
+                            leaf_archive::RecallAction::Preview => {
+                                if modleaf_platform::preview_file(
+                                    path,
+                                    modleaf_platform::PreviewSource::Restored,
+                                )
+                                .is_ok()
+                                {
+                                    "已取回并请求系统预览"
+                                } else {
+                                    let file = restored.checked_path(state)?;
+                                    modleaf_platform::reveal_file(file)
+                                        .context("文件已取回，预览不可用，请查看微信原位置")?;
+                                    "已取回，预览不可用，已在访达中显示"
+                                }
+                            }
+                            leaf_archive::RecallAction::Open => {
+                                modleaf_platform::open_file(path)
+                                    .context("文件已取回，请从微信原位置打开")?;
+                                "已校验并请求打开"
+                            }
+                        };
                         return Ok(Some(format!(
-                            "已校验并请求打开，耗时 {:.1} 秒",
+                            "{outcome}，耗时 {:.1} 秒",
                             req.started.elapsed().as_secs_f32()
                         )));
                     }

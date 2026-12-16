@@ -273,7 +273,21 @@ impl Desktop {
             Ok(Outcome::Preview(p)) => {
                 self.library.invalidate_thumbnail(&p.row);
                 if self.dialog.is_none() {
-                    self.dialog = Some(Dialog::Preview(Box::new(Preview::new(ctx, *p))));
+                    // Only a user-requested, already verified WeChat preview can
+                    // enter this branch. Background thumbnails never reach it.
+                    if p.row.source == Source::Wechat
+                        && recall_action(p.row.name()) == Some(RecallAction::Preview)
+                        && p.path.file_name().and_then(|f| f.to_str()) == Some(p.row.name())
+                        && modleaf_platform::preview_file(
+                            &p.path,
+                            modleaf_platform::PreviewSource::Cached,
+                        )
+                        .is_ok()
+                    {
+                        self.report(false, "已校验临时副本并请求系统预览");
+                    } else {
+                        self.dialog = Some(Dialog::Preview(Box::new(Preview::new(ctx, *p))));
+                    }
                 }
             }
             Ok(Outcome::Trim(n)) => {

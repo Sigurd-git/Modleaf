@@ -33,7 +33,7 @@ impl State {
             s.captures_cards() && *s == self.settings()? && valid_chat(&card.chat),
             "微信取回已关闭或当前来源不可用"
         );
-        ensure!(can_open(&card.name), "此类文件请在归档文件中手动取回");
+        ensure!(can_recall(&card.name), "此类文件请在归档文件中手动取回");
         let catalog = Cards::load(self, s, task)?;
         let r = catalog.unique(&card.name, &card.size)?;
         ensure!(
@@ -152,7 +152,7 @@ impl RestoredCard {
             state.origin(r, Some(card))?.is_some()
                 && state.record(&r.target, &r.id)? == *r
                 && state.paths(&s, r)?.first() == Some(&self.path)
-                && can_open(r.name())
+                && can_recall(r.name())
                 && state.restored_links(&s, r, self.stamp)?
                 && fs::stamp(&self.path)? == self.stamp,
             "取回文件已变化，未自动打开"

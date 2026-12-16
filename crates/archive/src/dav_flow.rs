@@ -521,3 +521,260 @@ fn passive_and_preview_evidence_is_local_and_revocable() -> Result<()> {
     assert!(state.match_card(&s, &visible, &task).is_err());
     Ok(())
 }
+
+#[test]
+fn historical_matches_are_distinct_exact_and_click_gated() -> Result<()> {
+    let vault = Server::new();
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let producer = State::new(&base.join("maker"), &base.join("maker-data"))?;
+    let state = State::new(&base.join("home"), &base.join("data"))?;
+    let task = Task::default();
+    let profile = Profile::server(
+        "Sample".into(),
+        Network {
+            endpoint: vault.endpoint.clone(),
+            username: "test".into(),
+            root: "/shared/".into(),
+            ..Default::default()
+        },
+        Policy {
+            minimum_mib: 0,
+            sources: [Source::Wechat].into(),
+            ..Default::default()
+        },
+    )?;
+    let mut cfg = Settings::default();
+    cfg.upsert(profile.clone())?;
+    cfg.recall_enabled = true;
+    state.save(&cfg)?;
+    producer.save(&cfg)?;
+    let name = "example (1).txt";
+    let event = card("History sample", name, "4.0K");
+    let bytes = vec![0x61; 4096];
+    let rel = format!("alice/msg/file/2021-03/{name}");
+    put_attachment(&producer.source(&cfg, Source::Wechat)?.join(&rel), &bytes)?;
+    let dest = state.source(&cfg, Source::Wechat)?.join(&rel);
+    fs::create_dir_all(dest.parent().unwrap())?;
+    assert_eq!(
+        producer
+            .connect(&profile, "fixture", &task)?
+            .backup(None)?
+            .added,
+        1
+    );
+    assert_eq!(state.connect(&profile, "fixture", &task)?.sync()?.added, 1);
+    let r = state.rows(&profile.target)?.remove(0);
+    let root = state.root(&r.target)?;
+    let before = vault.state.lock().unwrap().requests.len();
+    let lookup = |c: &Card| state.match_card(&cfg, c, &task);
+    assert!(lookup(&event).is_err());
+    state.historical_fixture(&r, &event, 14_999)?;
+    assert!(lookup(&event).is_err());
+    let mut late = event.clone();
+    late.minute += 1;
+    state.historical_fixture(&r, &late, 16_000)?;
+    assert!(lookup(&late).is_err());
+    let proof = state.historical_fixture(&r, &event, 16_000)?;
+    let index = state.wechat_index(&task)?;
+    assert_eq!(
+        (
+            index.verified,
+            index.historical,
+            index.missing,
+            index.unverified
+        ),
+        (0, 1, 1, 0)
+    );
+    assert!(index.historical_match(&r));
+    assert_eq!(index.displayed_minute(&r), Some(event.minute));
+    assert!(
+        state
+            .history_jobs(&cfg, HistoryScope::Backups, &task)?
+            .is_empty()
+    );
+    assert!(!root.join("wechat-search").join(r.filename()).exists());
+    assert!(!root.join("wechat-origin").join(r.filename()).exists());
+    for other in [
+        late,
+        card("other", name, "4.0K"),
+        card("History sample", "example.txt", "4.0K"),
+        card("History sample", name, "4.0KB"),
+        card("History sample", name, "4.1K"),
+        card("History sample", name, ""),
+        card("History sample", "EXAMPLE (1).txt", "4.0K"),
+    ] {
+        assert!(lookup(&other).is_err());
+    }
+    let correct = fs::read(&proof)?;
+    let mut changed: serde_json::Value = serde_json::from_slice(&correct)?;
+    changed["pair"] = sha(b"different").into();
+    files::json(&proof, &changed, true)?;
+    assert!(lookup(&event).is_err());
+    fs::write(&proof, correct)?;
+    let manifest = root.join(r.manifest());
+    let original = fs::read(&manifest)?;
+    let mut altered = original.clone();
+    altered.push(b' ');
+    fs::write(&manifest, altered)?;
+    assert!(lookup(&event).is_err());
+    fs::write(&manifest, original)?;
+    let veto = root.join("wechat-unresolved").join(r.filename());
+    files::write(&veto, b"manual", false)?;
+    assert!(lookup(&event).is_err());
+    fs::remove_file(veto)?;
+    let other = dest.with_file_name("example.txt");
+    put_attachment(&other, &bytes)?;
+    assert!(lookup(&event).is_err());
+    fs::remove_file(other)?;
+    let choice = lookup(&event)?;
+    assert!(
+        state
+            .recall_choice(choice, "fixture", &task, |_| Ok(false))
+            .is_err()
+    );
+    assert_eq!(vault.state.lock().unwrap().requests.len(), before);
+    let mut gates = 0;
+    assert!(
+        state
+            .recall_choice(lookup(&event)?, "fixture", &task, |_| {
+                gates += 1;
+                Ok(gates == 1)
+            })
+            .is_err()
+    );
+    assert_eq!(gates, 2);
+    assert_eq!(vault.state.lock().unwrap().requests.len(), before + 1);
+    assert!(!dest.exists());
+    let obj = format!("{ROOT}/{}", r.object());
+    let content = vault
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(obj.clone(), vec![0x62; 4096])
+        .unwrap();
+    assert!(
+        state
+            .recall_choice(lookup(&event)?, "fixture", &task, |_| Ok(true))
+            .is_err()
+    );
+    assert!(!dest.exists());
+    vault.state.lock().unwrap().files.insert(obj, content);
+    let restored = state.recall_choice(lookup(&event)?, "fixture", &task, |_| Ok(true))?;
+    assert_eq!(restored.checked_path(&state)?, dest);
+    assert_eq!(fs::read(&dest)?, bytes);
+    assert!(lookup(&event).is_err());
+    let after = state.wechat_index(&task)?;
+    assert_eq!((after.verified, after.historical, after.present), (0, 1, 1));
+    fs::remove_file(proof)?;
+    assert!(restored.checked_path(&state).is_err());
+    assert_eq!(state.wechat_index(&task)?.historical, 0);
+    Ok(())
+}
+
+#[test]
+fn five_preview_formats_auto_recover_through_both_sources() -> Result<()> {
+    let vault = Server::new();
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let producer = State::new(&base.join("maker"), &base.join("maker-data"))?;
+    let state = State::new(&base.join("home"), &base.join("data"))?;
+    let task = Task::default();
+    let profile = Profile::server(
+        "Sample".into(),
+        Network {
+            endpoint: vault.endpoint.clone(),
+            username: "test".into(),
+            root: "/shared/".into(),
+            ..Default::default()
+        },
+        Policy {
+            minimum_mib: 0,
+            sources: [Source::Wechat].into(),
+            ..Default::default()
+        },
+    )?;
+    let mut cfg = Settings::default();
+    cfg.upsert(profile.clone())?;
+    cfg.recall_enabled = true;
+    state.save(&cfg)?;
+    producer.save(&cfg)?;
+    let maker = producer
+        .source(&cfg, Source::Wechat)?
+        .join("alice/msg/file/2021-03");
+    let dest = state
+        .source(&cfg, Source::Wechat)?
+        .join("alice/msg/file/2021-03");
+    fs::create_dir_all(&dest)?;
+    let names = [
+        "archive.zip",
+        "disk.dmg",
+        "paper.doc",
+        "backup.tar.gz",
+        "images.rar",
+    ];
+    let mut events = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        put_attachment(&maker.join(name), &vec![0x31 + i as u8; 4096])?;
+        events.push(card("Chat", name, "4.0K"));
+    }
+    assert_eq!(producer.observe_cards(&cfg, &events)?, 5);
+    assert_eq!(
+        producer
+            .connect(&profile, "fixture", &task)?
+            .backup(None)?
+            .added,
+        5
+    );
+    assert_eq!(producer.wechat_index(&task)?.verified, 5);
+    assert_eq!(state.connect(&profile, "fixture", &task)?.sync()?.added, 5);
+    let rows = state.rows(&profile.target)?;
+    for (i, event) in events.iter().enumerate() {
+        let name = names[i];
+        let r = rows.iter().find(|r| r.name() == name).unwrap();
+        let lookup = |c: &Card| state.match_card(&cfg, c, &task);
+        let before = vault.state.lock().unwrap().requests.len();
+        assert!(lookup(event).is_err());
+        state.historical_fixture(r, event, 18000)?;
+        let idx = state.wechat_index(&task)?;
+        assert_eq!(idx.historical_preview, i + 1);
+        assert_eq!(idx.status(r), Some(CardStatus::Missing));
+        assert_eq!(idx.displayed_minute(r), Some(event.minute));
+        assert!(!can_open(name));
+        assert_eq!(recall_action(name), Some(RecallAction::Preview));
+        let mut wrong = event.clone();
+        wrong.minute += 1;
+        assert!(lookup(&wrong).is_err());
+        assert!(lookup(&card("Other", name, "4.0K")).is_err());
+        assert!(lookup(&card("Chat", name, "4.1K")).is_err());
+        assert!(
+            state
+                .recall_choice(lookup(event)?, "fixture", &task, |_| Ok(false))
+                .is_err()
+        );
+        assert_eq!(before, vault.state.lock().unwrap().requests.len());
+        let restored = state.recall_choice(lookup(event)?, "fixture", &task, |_| Ok(true))?;
+        assert_eq!(restored.checked_path(&state)?, dest.join(name));
+        assert_eq!(fs::read(dest.join(name))?, fs::read(maker.join(name))?);
+        assert!(lookup(event).is_err());
+        // The independent local backup must work as well, without historical data.
+        fs::remove_file(maker.join(name))?;
+        let live = producer.match_card(&cfg, event, &task)?;
+        let original = producer.recall_choice(live, "fixture", &task, |_| Ok(true))?;
+        assert_eq!(original.checked_path(&producer)?, maker.join(name));
+        assert_eq!(fs::read(maker.join(name))?, fs::read(dest.join(name))?);
+    }
+    let idx = state.wechat_index(&task)?;
+    assert_eq!(
+        (
+            idx.verified,
+            idx.historical,
+            idx.historical_preview,
+            idx.present,
+            idx.missing
+        ),
+        (0, 5, 5, 5, 0)
+    );
+    Ok(())
+}

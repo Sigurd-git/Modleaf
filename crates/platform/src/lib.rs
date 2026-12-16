@@ -64,6 +64,27 @@ pub fn open_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Distinguish a restored WeChat original from a short-lived library preview.
+#[derive(Clone, Copy)]
+pub enum PreviewSource {
+    Restored,
+    Cached,
+}
+
+/// Show a verified user-requested file in a native Quick Look panel. No file
+/// handler, extraction program or disk-image launcher is invoked.
+pub fn preview_file(path: &Path, source: PreviewSource) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::preview_file(path, source)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, source);
+        anyhow::bail!("system preview requires macOS")
+    }
+}
+
 /// Create a PNG thumbnail of an already verified local cache file.
 ///
 /// Run the synchronous wait on a background thread. `edge` must be at most

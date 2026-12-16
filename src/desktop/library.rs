@@ -5,11 +5,13 @@ const PAGE: usize = 9;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardFilter {
     Status(CardStatus),
+    Historical,
     Manual,
 }
 impl CardFilter {
-    fn accepts(self, status: CardStatus) -> bool {
+    fn accepts(self, status: CardStatus, index: &WeChatIndex, row: &Record) -> bool {
         match self {
+            Self::Historical => index.historical_match(row),
             Self::Status(expected) => expected == status,
             Self::Manual => !matches!(status, CardStatus::Present | CardStatus::Missing),
         }
@@ -17,6 +19,7 @@ impl CardFilter {
     fn label(self) -> &'static str {
         match self {
             Self::Status(status) => status.label(),
+            Self::Historical => "历史匹配",
             Self::Manual => "仅归档 · 手动取回",
         }
     }
@@ -231,9 +234,11 @@ impl Library {
                     || f.media.is_some_and(|m| r.media() != m)
                     || f.only_missing && !self.index.missing[i]
                     || f.card.is_some_and(|filter| {
-                        !cards
-                            .and_then(|index| index.status(r))
-                            .is_some_and(|status| filter.accepts(status))
+                        !cards.is_some_and(|index| {
+                            index
+                                .status(r)
+                                .is_some_and(|status| filter.accepts(status, index, r))
+                        })
                     })
                 {
                     return None;
@@ -885,10 +890,11 @@ impl Desktop {
                         names.add(
                             Label::new(
                                 caption(format!(
-                                    "{}  ·  {}  ·  {}",
+                                    "{}  ·  {}  ·  {}{}",
                                     date(r.stamp.mtime).split(' ').next().unwrap_or(""),
                                     human(r.bytes),
-                                    presence.label()
+                                    presence.label(),
+                                    if self.cards.as_ref().is_some_and(|idx| idx.historical_match(r)) {"  ·  历史匹配"} else {""}
                                 ))
                                 .size(12.5),
                             )
@@ -980,6 +986,16 @@ impl Desktop {
                         if let Some(status) = self.cards.as_ref().and_then(|index| index.status(r))
                         {
                             ui.label(caption(format!("微信取回  ·  {}", status.label())));
+                            if matches!(status,CardStatus::Missing|CardStatus::Present)
+                                && recall_action(r.name())==Some(RecallAction::Preview) {
+                                ui.label(caption("点微信原卡片可自动取回并预览。不会自动解压、挂载或启动 Word。"));
+                            }
+                            if self.cards.as_ref().is_some_and(|idx|idx.historical_match(r)) {
+                                ui.label(caption("历史匹配  ·  两次搜索一致，未核验本机原件。原消息若已删除，仍有同名误配的可能。"));
+                                if self.cards.as_ref().is_some_and(|idx| idx.displayed_size_read_visually(r)){
+                                    ui.label(caption("文件大小来自两次独立的卡片画面识别。"));
+                                }
+                            }
                             if let Some(minute) = self
                                 .cards
                                 .as_ref()
@@ -1104,14 +1120,15 @@ impl Desktop {
             .iter()
             .filter(|r| {
                 r.source == Source::Wechat
-                    && self.cards.as_ref().and_then(|index| index.status(r))
-                        != Some(CardStatus::Present)
+                    && !self.cards.as_ref().is_some_and(|index| {
+                        index.status(r) == Some(CardStatus::Present) && !index.historical_match(r)
+                    })
             })
             .count();
         if manual > 0 {
             ui.colored_label(
                 WARN,
-                format!("有 {manual} 份微信文件尚未匹配原卡片，释放后请从「归档文件」手动取回。"),
+                format!("有 {manual} 份微信文件缺少原件与卡片的核验记录。释放后可能需要在「归档文件」中手动取回。"),
             );
         }
         ScrollArea::vertical().max_height(165.).show(ui, |ui| {

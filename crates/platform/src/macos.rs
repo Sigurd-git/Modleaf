@@ -15,7 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const QUARANTINE: &CStr = c"com.apple.quarantine";
 
+mod preview;
 mod thumbnail;
+pub(super) use preview::preview_file;
 #[cfg(feature = "app-icons")]
 pub(crate) use thumbnail::app_icon_png;
 pub(super) use thumbnail::thumbnail_png;
@@ -124,6 +126,10 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>> {
     })
 }
 
+fn file_stamp(m: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
+}
+
 fn recheck_file(path: &Path, verified: &File) -> Result<()> {
     // NSWorkspace accepts URLs, so it necessarily resolves the final path.
     // Recheck immediately before dispatch, and keep the inspected file open.
@@ -132,19 +138,7 @@ fn recheck_file(path: &Path, verified: &File) -> Result<()> {
         .metadata()
         .context("recheck recovery file")?;
     ensure!(
-        (
-            first.dev(),
-            first.ino(),
-            first.len(),
-            first.mtime(),
-            first.mtime_nsec()
-        ) == (
-            fresh.dev(),
-            fresh.ino(),
-            fresh.len(),
-            fresh.mtime(),
-            fresh.mtime_nsec()
-        ),
+        file_stamp(&first) == file_stamp(&fresh),
         "recovery file changed before dispatch"
     );
     Ok(())

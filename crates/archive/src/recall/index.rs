@@ -40,15 +40,26 @@ impl State {
                 continue;
             }
             out.documents += 1;
-            let minute = self.origin(r, None).ok().flatten();
-            if minute.is_some() {
-                out.verified += 1;
+            let evidence = self.evidence(r, None).ok().flatten();
+            let minute = evidence.map(origin::Evidence::minute);
+            match evidence {
+                Some(origin::Evidence::Original(_)) => out.verified += 1,
+                Some(origin::Evidence::Historical {
+                    preview_only,
+                    visual_size,
+                    ..
+                }) => {
+                    out.historical += 1;
+                    out.historical_preview += usize::from(preview_only);
+                    out.historical_visual += usize::from(visual_size);
+                }
+                None => {}
             }
             let name = card_name(r.name());
             let status = if r.paths.len() != 1 || (r.migration.is_some() && minute.is_none()) {
                 out.multi_path += 1;
                 CardStatus::Multiple
-            } else if !can_open(r.name()) || !can_open(&name) {
+            } else if !can_recall(r.name()) || !can_recall(&name) {
                 out.unsupported += 1;
                 CardStatus::Unsupported
             } else if !regular || minute.is_none() || s.disabled.contains(&Source::Wechat) {
@@ -103,7 +114,7 @@ impl State {
             out.entries
                 .entry(r.target.clone())
                 .or_default()
-                .insert(r.id.clone(), (status, minute));
+                .insert(r.id.clone(), IndexEntry { status, evidence });
         }
         out.candidates = out.present + out.missing + out.inaccessible;
         task.check()?;
@@ -126,7 +137,7 @@ impl CardStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Multiple => "关联多个路径，需手动取回",
-            Self::Unsupported => "此格式不自动打开",
+            Self::Unsupported => "此格式不支持自动取回",
             Self::Unverified => "来源未确认，请手动取回",
             Self::Ambiguous => "文件名和显示大小有冲突",
             Self::Missing => "本机缺失，已匹配微信卡片",
@@ -136,11 +147,23 @@ impl CardStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    status: CardStatus,
+    evidence: Option<origin::Evidence>,
+}
+
 #[derive(Default, Debug, Serialize)]
 pub struct WeChatIndex {
     pub documents: usize,
     pub other_media: usize,
+    /// Original-based associations. Excludes historical matches.
     pub verified: usize,
+    /// Historical matches are a subset of the status totals.
+    pub historical: usize,
+    /// Uses Quick Look after restoring, never the default application.
+    pub historical_preview: usize,
+    pub historical_visual: usize,
     pub candidates: usize,
     pub present: usize,
     pub missing: usize,
@@ -152,15 +175,33 @@ pub struct WeChatIndex {
     /// Subset of ambiguous, detected against local attachments on disk.
     pub local_conflicts: usize,
     #[serde(skip)]
-    entries: BTreeMap<String, BTreeMap<String, (CardStatus, Option<i64>)>>,
+    entries: BTreeMap<String, BTreeMap<String, IndexEntry>>,
 }
 
 impl WeChatIndex {
+    fn entry(&self, row: &Record) -> Option<IndexEntry> {
+        self.entries.get(&row.target)?.get(&row.id).copied()
+    }
+    pub fn historical_match(&self, row: &Record) -> bool {
+        matches!(
+            self.entry(row).and_then(|e| e.evidence),
+            Some(origin::Evidence::Historical { .. })
+        )
+    }
+    pub fn displayed_size_read_visually(&self, row: &Record) -> bool {
+        matches!(
+            self.entry(row).and_then(|e| e.evidence),
+            Some(origin::Evidence::Historical {
+                visual_size: true,
+                ..
+            })
+        )
+    }
     pub fn status(&self, row: &Record) -> Option<CardStatus> {
-        Some(self.entries.get(&row.target)?.get(&row.id)?.0)
+        Some(self.entry(row)?.status)
     }
     pub fn displayed_minute(&self, row: &Record) -> Option<i64> {
-        self.entries.get(&row.target)?.get(&row.id)?.1
+        Some(self.entry(row)?.evidence?.minute())
     }
 }
 

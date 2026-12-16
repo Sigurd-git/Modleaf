@@ -8,7 +8,7 @@ struct Message {
 }
 pub(super) struct Loaded {
     pub(super) row: Record,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     lines: Vec<Message>,
     partial: bool,
     picture: Option<egui::ColorImage>,

@@ -21,8 +21,8 @@ dispatch2 = "0.3"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSGeometry", "NSString", "NSURL", "NSError", "objc2-core-foundation", "NSTimer", "NSDate", "block2"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "NSPanel", "NSWindow", "NSView", "NSResponder", "NSApplication", "NSGraphics", "NSButton", "NSControl", "NSTextField", "NSFont", "NSColor", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSGeometry", "NSString", "NSURL", "NSError", "objc2-core-foundation", "NSTimer", "NSDate", "NSByteCountFormatter", "NSFormatter", "block2"] }
 security-framework = { version = "3", optional = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

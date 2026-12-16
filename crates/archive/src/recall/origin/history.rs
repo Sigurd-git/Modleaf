@@ -118,7 +118,13 @@ impl State {
         Ok(receipt.seal == self.local_key(false)?.tag(&("backup", r))?)
     }
 
-    fn agrees(&self, key: &DeviceKey, file: &str, minute: i64, tags: &[String]) -> Result<bool> {
+    pub(super) fn agrees(
+        &self,
+        key: &DeviceKey,
+        file: &str,
+        minute: i64,
+        tags: &[String],
+    ) -> Result<bool> {
         let Some(raw) = fs::absent(fs::small(&self.observation_path(file)?, 512))? else {
             return Ok(true);
         };
@@ -215,8 +221,8 @@ impl State {
                 || r.paths.len() != 1
                 || r.migration.is_some()
                 || !matches!(r.stamp.links, 1 | 2)
-                || !can_open(r.name())
-                || !can_open(&card_name(r.name()))
+                || !can_recall(r.name())
+                || !can_recall(&card_name(r.name()))
                 || blocked.contains(&r.target)
                 || !catalog.unique_display(r)
                 || (scope == HistoryScope::Backups
@@ -253,7 +259,7 @@ impl State {
                 // This is never name-only inference: the complete set of two
                 // links must still have the exact device, inode and version.
                 let old = p.rsplit('/').next().unwrap_or_default();
-                if !can_open(old) || card_name(old) != card_name(r.name()) {
+                if !can_recall(old) || card_name(old) != card_name(r.name()) {
                     continue;
                 }
                 Some(r.migrate(vec![p.clone()])?)
